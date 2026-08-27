@@ -1,0 +1,14 @@
+# Build output
+/yard
+/dist/
+
+# Beads keeps its working database local; only the JSONL export is shared.
+.beads/*.db
+.beads/embeddeddolt/
+.beads/backup/
+.beads/last-touched
+.beads/interactions.jsonl
+
+# Editor / OS
+.DS_Store
+*.swp

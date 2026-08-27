@@ -1,0 +1,114 @@
+// Command yard is a dashboard for parallel agent work: which lanes exist,
+// which Claude Code session is on each, what beads they carry, and which ones
+// are blocked waiting on you.
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/zachdrever/yard/internal/ui"
+	"github.com/zachdrever/yard/internal/yard"
+)
+
+func main() {
+	var (
+		asJSON   = flag.Bool("json", false, "print the joined view as JSON and exit")
+		plain    = flag.Bool("plain", false, "print a one-shot table instead of starting the TUI")
+		closed   = flag.Bool("closed", false, "include closed beads")
+		dir      = flag.String("C", "", "run as if yard was started in this directory")
+		interval = flag.Duration("interval", 5*time.Second, "how often the TUI refreshes")
+		version  = flag.Bool("version", false, "print version and exit")
+	)
+	flag.Parse()
+
+	if *version {
+		fmt.Println("yard dev")
+		return
+	}
+
+	cwd := *dir
+	if cwd == "" {
+		var err error
+		if cwd, err = os.Getwd(); err != nil {
+			fail(err)
+		}
+	}
+
+	// The one-shot modes build once and exit; the TUI owns its own refresh.
+	if *asJSON || *plain {
+		y, err := yard.Build(cwd, *closed)
+		if err != nil {
+			fail(err)
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(y); err != nil {
+				fail(err)
+			}
+			return
+		}
+		printPlain(y)
+		return
+	}
+
+	p := tea.NewProgram(
+		ui.New(cwd, *interval, *closed),
+		tea.WithAltScreen(),
+	)
+	if _, err := p.Run(); err != nil {
+		fail(err)
+	}
+}
+
+// printPlain is the pre-TUI view: enough to read the join at a glance and to
+// keep yard useful in a pipe once the TUI exists.
+func printPlain(y *yard.Yard) {
+	fmt.Printf("yard: %s\n\n", y.Root)
+	fmt.Printf("%-11s  %-38s  %-26s  %s\n", "STATUS", "BRANCH", "SESSION", "BEADS")
+	for _, l := range y.Lanes {
+		session := "-"
+		if p := l.Primary(); p != nil {
+			// Truncate the name before appending the count, so a long name
+			// never swallows the marker saying other sessions share the lane.
+			suffix := ""
+			if len(l.Sessions) > 1 {
+				suffix = fmt.Sprintf(" (+%d)", len(l.Sessions)-1)
+			}
+			session = truncate(p.Name, 26-len(suffix)) + suffix
+		}
+		counts := l.CountByPriority()
+		beads := fmt.Sprintf("%d", len(l.Beads))
+		if counts[0]+counts[1] > 0 {
+			beads = fmt.Sprintf("%d  P0:%d P1:%d", len(l.Beads), counts[0], counts[1])
+		}
+		fmt.Printf("%-11s  %-38s  %-26s  %s\n", l.Status(), truncate(l.Branch, 38), session, beads)
+	}
+
+	fmt.Printf("\n%d untagged open beads", len(y.Untagged))
+	if len(y.Orphans) > 0 {
+		fmt.Printf(", %d sessions outside any worktree", len(y.Orphans))
+	}
+	fmt.Println()
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 1 {
+		return s[:n]
+	}
+	return s[:n-1] + "…"
+}
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, "yard:", err)
+	os.Exit(1)
+}
