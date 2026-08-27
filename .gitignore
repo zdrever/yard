@@ -13,3 +13,6 @@
 *.db
 .beads-credential-key
 .beads/proxieddb/
+
+# Per-machine agent audit log, ignored in the other repos too.
+.beads/interactions.jsonl
