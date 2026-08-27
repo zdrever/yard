@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -83,11 +84,16 @@ func printPlain(y *yard.Yard) {
 			}
 			session = truncate(p.Name, 26-len(suffix)) + suffix
 		}
-		counts := l.CountByPriority()
+		// Only name the priorities actually present, so an empty lane reads as
+		// "0" rather than a row of zeroes.
 		beads := fmt.Sprintf("%d", len(l.Beads))
-		if counts[0]+counts[1] > 0 {
-			beads = fmt.Sprintf("%d  P0:%d P1:%d", len(l.Beads), counts[0], counts[1])
+		parts := []string{beads}
+		for p, c := range l.CountByPriority() {
+			if c > 0 && p <= 2 {
+				parts = append(parts, fmt.Sprintf("P%d:%d", p, c))
+			}
 		}
+		beads = strings.Join(parts, " ")
 		fmt.Printf("%-11s  %-38s  %-26s  %s\n", l.Status(), truncate(l.Branch, 38), session, beads)
 	}
 

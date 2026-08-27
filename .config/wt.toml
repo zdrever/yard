@@ -1,0 +1,17 @@
+# yard worktree automation. See CLAUDE.md for project conventions.
+#
+# Create a worktree with:
+#   wt switch --create feat/<slug>
+#
+# Worktrees share the main worktree's beads database, so a bead claimed in one
+# lane is visible from every other.
+
+[[pre-start]]
+deps = "go mod download"
+
+[[pre-start]]
+# Worktrees share the main worktree's .beads/ database via env var.
+beads-envrc = '''printf 'export BEADS_DIR=%s/.beads\n' $(realpath {{ worktree_path }}/../{{ repo }}) >> {{ worktree_path }}/.envrc && direnv allow {{ worktree_path }}'''
+
+[step.copy-ignored]
+exclude = [".beads/", ".dolt/"]
