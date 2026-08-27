@@ -2,18 +2,13 @@
 /yard
 /dist/
 
-# Beads keeps its working database local; only the JSONL export is shared.
-.beads/*.db
-.beads/embeddeddolt/
-.beads/backup/
-.beads/last-touched
-.beads/interactions.jsonl
-
 # Editor / OS
 .DS_Store
 *.swp
 
-# Beads / Dolt files (added by bd init)
+# Beads / Dolt files (added by bd init). The working database stays local;
+# .beads/issues.jsonl is the shared export and is deliberately tracked.
+# .beads/.gitignore covers the rest of that directory.
 .dolt/
 *.db
 .beads-credential-key
