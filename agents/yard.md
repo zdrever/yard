@@ -51,10 +51,11 @@ Rules:
   mis-tagged bead sends an agent down the wrong lane, which is far more
   expensive than one clarifying question.
 - Tag in batches when the user confirms a group, one `bd update` per bead.
-- **Untagging leaves a residue.** `--set-metadata branch=` sets the key to an
-  empty string rather than deleting it, and `--metadata '{}'` does not clear
-  it either. An empty value reads as untagged everywhere in yard and drops out
-  of `--metadata-field` filters, so this is cosmetic — but say so plainly
+- **Untag with `--unset-metadata branch`**, which removes the key outright.
+  `--set-metadata branch=` sets it to an empty string rather than deleting it,
+  and `--metadata '{}'` does not clear it either. Both read as untagged
+  everywhere in yard and drop out of `--metadata-field` filters, so the
+  difference is cosmetic — but if you took either shortcut, say so plainly
   rather than claiming the key was removed.
 - Beads tagged onto a branch with no live worktree resurface in `untagged[]`.
   That usually means the lane was merged and cleaned up while the bead stayed
