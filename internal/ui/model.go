@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/zachdrever/yard/internal/term"
 	"github.com/zachdrever/yard/internal/yard"
 )
 
@@ -16,13 +17,18 @@ type tab int
 const (
 	tabLanes tab = iota
 	tabBeads
+	tabTerm
 )
 
 func (t tab) String() string {
-	if t == tabBeads {
+	switch t {
+	case tabBeads:
 		return "Beads"
+	case tabTerm:
+		return "Terminal"
+	default:
+		return "Lanes"
 	}
-	return "Lanes"
 }
 
 // Model is the root Bubble Tea model. yard is strictly a reader: nothing in
@@ -46,21 +52,36 @@ type Model struct {
 	filter    textinput.Model
 	filtering bool
 
+	// The embedded terminal is created lazily on first entry to its tab.
+	// termFocus decides whether keys go to the child or to yard.
+	term       *term.Terminal
+	termCmd    []string
+	termFocus  bool
+	termErr    error
+	termFresh  bool
+	releaseKey string
+
 	width, height int
 	lastRefresh   time.Time
 }
 
-func New(dir string, interval time.Duration, includeClosed bool) Model {
+func New(dir string, interval time.Duration, includeClosed bool, termCmd []string, releaseKey string) Model {
 	ti := textinput.New()
 	ti.Prompt = "/"
 	ti.Placeholder = "filter beads"
 	ti.CharLimit = 80
 
+	if releaseKey == "" {
+		releaseKey = DefaultReleaseKey
+	}
+
 	return Model{
-		dir:      dir,
-		interval: interval,
-		closed:   includeClosed,
-		filter:   ti,
+		dir:        dir,
+		interval:   interval,
+		closed:     includeClosed,
+		filter:     ti,
+		termCmd:    termCmd,
+		releaseKey: releaseKey,
 	}
 }
 
@@ -95,6 +116,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		if m.term != nil {
+			w, h := m.termSize()
+			m.term.Resize(w, h)
+		}
 		return m, nil
 
 	case tickMsg:
@@ -113,6 +138,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.clampCursors()
 		return m, nil
 
+	case termOutputMsg:
+		// Re-arm so the pane keeps following the child.
+		if m.term != nil {
+			return m, waitForTerm(m.term)
+		}
+		return m, nil
+
+	case termExitedMsg:
+		m.termErr = msg.err
+		m.termFocus = false
+		return m, nil
+
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
@@ -120,6 +157,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// A focused terminal takes every key except the release chord, otherwise
+	// the child could never receive q, tab, or a digit.
+	if m.tab == tabTerm && m.termFocus && m.term != nil {
+		if msg.String() == m.releaseKey {
+			m.termFocus = false
+			return m, nil
+		}
+		if b := term.Encode(msg); b != nil {
+			_ = m.term.Send(b)
+		}
+		return m, nil
+	}
+
 	// While the filter box has focus it owns almost every key.
 	if m.filtering {
 		switch msg.String() {
@@ -148,17 +198,19 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.showHelp = !m.showHelp
 
 	case "tab":
-		if m.tab == tabLanes {
-			m.tab = tabBeads
-		} else {
-			m.tab = tabLanes
-		}
+		m.tab = (m.tab + 1) % 3
 		m.detail = false
+		if m.tab == tabTerm {
+			return m, m.startTerm(false)
+		}
 
 	case "1":
 		m.tab, m.detail = tabLanes, false
 	case "2":
 		m.tab, m.detail = tabBeads, false
+	case "3":
+		m.tab, m.detail = tabTerm, false
+		return m, m.startTerm(false)
 
 	case "/":
 		if m.tab == tabBeads {
@@ -167,9 +219,32 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "r":
+		// On the Terminal tab r restarts the child, resuming whatever the
+		// configured command resumes; elsewhere it refreshes the dashboard.
+		if m.tab == tabTerm {
+			m.stopTerm()
+			m.termErr = nil
+			return m, m.startTerm(false)
+		}
 		return m, m.refresh()
 
+	case "R":
+		// A clean slate: the same command with its resume flags stripped. The
+		// previous conversation is not destroyed, only left behind — it is
+		// still reachable with claude --resume.
+		if m.tab == tabTerm {
+			m.stopTerm()
+			m.termErr = nil
+			return m, m.startTerm(true)
+		}
+
 	case "enter":
+		if m.tab == tabTerm {
+			if m.term != nil {
+				m.termFocus = true
+			}
+			return m, nil
+		}
 		m.detail = !m.detail
 
 	case "esc":
@@ -287,6 +362,10 @@ func (m Model) View() string {
 	}
 
 	switch {
+	case m.tab == tabTerm:
+		b.WriteString(m.termView())
+		b.WriteString(m.termFooter())
+		return b.String()
 	case m.detail:
 		b.WriteString(m.detailView())
 	case m.tab == tabLanes:
@@ -301,7 +380,7 @@ func (m Model) View() string {
 
 func (m Model) header() string {
 	tabs := []string{}
-	for _, t := range []tab{tabLanes, tabBeads} {
+	for _, t := range []tab{tabLanes, tabBeads, tabTerm} {
 		label := t.String()
 		if t == tabBeads && m.y != nil {
 			label = fmt.Sprintf("%s (%d)", label, len(m.visibleBeads()))
@@ -347,7 +426,7 @@ func (m Model) footer() string {
 		parts = append(parts, styErr.Render("error: "+m.err.Error()))
 	}
 	if !m.lastRefresh.IsZero() {
-		parts = append(parts, styFaint.Render(fmt.Sprintf("updated %s ago", shortDuration(time.Since(m.lastRefresh)))))
+		parts = append(parts, styFaint.Render("updated "+agoPhrase(time.Since(m.lastRefresh))))
 	}
 	parts = append(parts, styFaint.Render("? help · q quit"))
 	return "\n" + strings.Join(parts, styFaint.Render(" · ")) + "\n"
@@ -355,7 +434,7 @@ func (m Model) footer() string {
 
 func (m Model) helpView() string {
 	rows := [][2]string{
-		{"1 / 2 / tab", "switch between Lanes and Beads"},
+		{"1 / 2 / 3 / tab", "switch between Lanes, Beads and Terminal"},
 		{"j k ↑ ↓", "move"},
 		{"g G", "jump to top / bottom"},
 		{"enter", "toggle detail for the selected row"},
@@ -363,6 +442,12 @@ func (m Model) helpView() string {
 		{"r", "refresh now"},
 		{"?", "toggle this help"},
 		{"q", "quit"},
+		{"", ""},
+		{"3", "open the Terminal tab (runs the orchestrator)"},
+		{"enter", "give the terminal focus"},
+		{m.releaseKey, "take focus back from the terminal"},
+		{"r", "restart the terminal, resuming its session"},
+		{"R", "restart the terminal with a fresh session"},
 	}
 	var b strings.Builder
 	b.WriteString(styTitle.Render("  keys") + "\n\n")

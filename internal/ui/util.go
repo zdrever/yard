@@ -48,6 +48,16 @@ func shortenPath(p string) string {
 	return p
 }
 
+// agoPhrase renders a duration as a past-tense phrase. shortDuration already
+// returns "just now" for sub-second gaps, which must not gain an "ago".
+func agoPhrase(d time.Duration) string {
+	s := shortDuration(d)
+	if s == "just now" {
+		return s
+	}
+	return s + " ago"
+}
+
 // shortDuration renders a coarse, single-unit age: the dashboard only needs to
 // distinguish seconds from minutes from hours.
 func shortDuration(d time.Duration) string {

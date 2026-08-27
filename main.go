@@ -24,6 +24,8 @@ func main() {
 		closed   = flag.Bool("closed", false, "include closed beads")
 		dir      = flag.String("C", "", "run as if yard was started in this directory")
 		interval = flag.Duration("interval", 5*time.Second, "how often the TUI refreshes")
+		termCmd  = flag.String("term", "claude --agent yard --continue", "command run in the Terminal tab (empty to use $SHELL)")
+		relKey   = flag.String("release-key", ui.DefaultReleaseKey, "chord that takes focus back from the Terminal tab")
 		version  = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -60,7 +62,7 @@ func main() {
 	}
 
 	p := tea.NewProgram(
-		ui.New(cwd, *interval, *closed),
+		ui.New(cwd, *interval, *closed, terminalCommand(*termCmd), *relKey),
 		tea.WithAltScreen(),
 	)
 	if _, err := p.Run(); err != nil {
@@ -102,6 +104,25 @@ func printPlain(y *yard.Yard) {
 		fmt.Printf(", %d sessions outside any worktree", len(y.Orphans))
 	}
 	fmt.Println()
+}
+
+// terminalCommand resolves what the Terminal tab runs. The default is the
+// orchestrator agent, which is the whole point of having a terminal in here;
+// an empty value falls back to the user's login shell.
+//
+// --continue makes the orchestrator durable. Quitting yard kills the child, so
+// without it every restart would lose the conversation and you would re-explain
+// the state of the yard each time. In a directory with no prior conversation
+// --continue simply starts a fresh one, so it is safe as a default.
+func terminalCommand(spec string) []string {
+	if fields := strings.Fields(spec); len(fields) > 0 {
+		return fields
+	}
+	shell := os.Getenv("SHELL")
+	if shell == "" {
+		shell = "/bin/sh"
+	}
+	return []string{shell}
 }
 
 func truncate(s string, n int) string {

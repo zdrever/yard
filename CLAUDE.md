@@ -12,13 +12,17 @@ into lanes. See README.md for what it is and how it installs.
 - `main.go` — flags, one-shot `--plain` / `--json` modes, TUI startup.
 - `agents/yard.md` — the orchestrator agent. Everything that writes lives
   behind this.
+- `internal/term/` — pty + VT emulator behind the Terminal tab. Knows nothing
+  about lanes or beads.
 - `hooks/attention.sh` — Notification hook feeding the attention signal.
 
 ## The invariant that matters
 
-**The TUI never mutates.** No keybinding may tag a bead, dispatch a message,
-or touch git. If a feature needs to write, it belongs in the orchestrator
-agent, not here. This is what makes the dashboard safe to leave running.
+**yard's own code never mutates.** No keybinding may tag a bead, dispatch a
+message, or touch git. If a feature needs to write, it belongs in the
+orchestrator agent, not here. This is what makes the dashboard safe to leave
+running. The Terminal tab does not breach this: it hosts a child process the
+user chose, it does not grow write paths of its own.
 
 ## Gates
 
@@ -41,6 +45,27 @@ go test ./...
   test anything that reads through `bd list`.
 - `bd` serialises metadata as an object in some commands and as a JSON-encoded
   string in others; `Metadata.UnmarshalJSON` accepts both.
+- **A terminal is not write-only.** Programs query it (cursor position,
+  background colour) and block for an answer. `x/vt` queues those replies on an
+  internal pipe; if nothing drains it, the parser blocks inside `emu.Write`
+  while the pty pump holds the mutex, and the UI deadlocks on the next render.
+  `drainReplies` exists for exactly this, and takes no lock on purpose.
+- A child inherits `cmd.Dir`. If that directory does not exist, exec fails with
+  a message that blames the *binary* — a confusing hour if you trust it.
+- `go test -tags smoke ./internal/term/ -run Smoke -v` drives the real binary
+  on a pty and prints the frames. It is how the deadlock above was found.
+- Bubble Tea v1 has ShowCursor/HideCursor but **no way to position the cursor**,
+  so a hosted child's cursor must be painted into the frame. `drawCursor` uses
+  `ansi.Cut` for width-aware slicing; naive byte indexing would split escape
+  sequences.
+- Quitting yard kills the terminal child, so the default term command carries
+  `claude --continue`. Without it the orchestrator would forget the yard on
+  every restart. `--continue` in a directory with no prior conversation starts
+  a fresh one rather than failing.
+- Picking a release chord is constrained. Extract the child's own table with
+  `strings $(command -v claude) | grep -oE '"ctrl\+[a-z]+":"[a-zA-Z:]+"'` and
+  cross-reference `zsh -c bindkey` before choosing. Of the left-hand chords
+  only ctrl+x is free in both, which is why it is the default.
 
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6cd5cc61 -->

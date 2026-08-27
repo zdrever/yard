@@ -16,3 +16,6 @@
 
 # Per-machine agent audit log, ignored in the other repos too.
 .beads/interactions.jsonl
+
+# Stray artifact: a nested tool run can leave an empty one behind.
+node_modules/

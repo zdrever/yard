@@ -34,11 +34,64 @@ terminal panes, and it does not need tmux.
 
 **yard reads. The orchestrator agent writes.**
 
-The TUI has no keybinding that mutates anything — no tagging, no dispatch, no
-git. That is deliberate: it makes the dashboard safe to leave running, and it
-puts every dangerous operation in one reviewable place. To act, talk to the
+yard's own code has no path that mutates anything — no tagging, no dispatch,
+no git. That is deliberate: it makes the dashboard safe to leave running, and
+it puts every dangerous operation in one reviewable place. To act, talk to the
 `yard` agent (see `agents/yard.md`), which tags beads, dispatches instructions
 to lane sessions via `SendMessage`, and reports what needs you.
+
+The Terminal tab is where that conversation happens — it hosts the agent
+rather than reimplementing it, so the invariant holds: the dashboard still
+writes nothing of its own.
+
+## The Terminal tab
+
+Press `3` for a real terminal embedded in yard, running `claude --agent yard`
+by default. It is a genuine VT emulator on a pty, so full-screen programs work
+— Claude Code renders inside it exactly as it would in its own window.
+
+While the terminal has focus every key goes to the child, including `q` and
+the digits. **`ctrl+x` takes focus back**; `enter` gives it again.
+
+`ctrl+x` is left-hand and is the one such chord that neither Claude Code nor
+zsh binds directly, so nothing in the agent is shadowed. The only cost is that
+zsh treats it as an emacs prefix, so a shell in the pane loses chords like
+`^X^E`. Change it with:
+
+```bash
+yard --release-key "ctrl+f"
+```
+
+### Restarting the orchestrator
+
+| key | |
+|---|---|
+| `r` | restart, **resuming** the same conversation |
+| `R` | restart with a **fresh** conversation |
+
+`R` strips the resume flags from the configured command rather than needing a
+second one. The old conversation is not destroyed, only left behind — it is
+still reachable with `claude --resume`.
+
+The child's cursor is painted into the frame as a reverse-video block —
+Bubble Tea can show or hide the real cursor but cannot place it at an
+arbitrary cell, so without this the input line would be impossible to
+navigate.
+
+```bash
+yard --term "claude --agent yard --continue"   # the default
+yard --term "$SHELL"                           # a plain shell
+yard --term ""                                 # also a shell ($SHELL, or /bin/sh)
+```
+
+**The orchestrator survives restarts.** Quitting yard kills the child, so the
+default carries `--continue`: the next time you open the tab, the conversation
+picks up where it left off instead of starting cold. In a directory with no
+prior conversation `--continue` just starts a fresh one, so it is safe
+everywhere.
+
+Mouse input is not forwarded yet, so mouse-driven programs in the pane will
+not respond to clicks. Keyboard-driven ones are fine.
 
 ## Install
 
@@ -104,13 +157,15 @@ yard --plain              # one-shot table, pipe-friendly
 yard --json               # the full join, for scripts and the agent
 yard --closed             # include closed beads
 yard --interval 2s        # refresh cadence (default 5s)
+yard --term "$SHELL"      # what the Terminal tab runs
+yard --release-key ctrl+f # chord that leaves the Terminal tab
 ```
 
 ### Keys
 
 | key | |
 |---|---|
-| `1` `2` `tab` | switch between Lanes and Beads |
+| `1` `2` `3` `tab` | switch between Lanes, Beads and Terminal |
 | `j` `k` `↑` `↓` | move |
 | `g` `G` | top / bottom |
 | `enter` | detail for the selected row |
@@ -118,6 +173,8 @@ yard --interval 2s        # refresh cadence (default 5s)
 | `r` | refresh now |
 | `?` | help |
 | `q` | quit |
+| `ctrl+x` | take focus back from the terminal (`--release-key`) |
+| `r` / `R` | restart the terminal, resuming / fresh |
 
 ## Tagging beads onto lanes
 

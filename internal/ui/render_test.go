@@ -41,7 +41,7 @@ func fixture() *yard.Yard {
 // then apply the given keys.
 func render(t *testing.T, keys ...string) string {
 	t.Helper()
-	var m tea.Model = New("/repo", time.Second, false)
+	var m tea.Model = New("/repo", time.Second, false, nil, "")
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	m, _ = m.Update(refreshedMsg{y: fixture()})
 	for _, k := range keys {
@@ -90,7 +90,7 @@ func TestBeadsViewListsTaggedAndUntagged(t *testing.T) {
 }
 
 func TestFilterNarrowsBeads(t *testing.T) {
-	var m tea.Model = New("/repo", time.Second, false)
+	var m tea.Model = New("/repo", time.Second, false, nil, "")
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	m, _ = m.Update(refreshedMsg{y: fixture()})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
@@ -108,7 +108,7 @@ func TestFilterNarrowsBeads(t *testing.T) {
 }
 
 func TestDetailViewShowsAttentionMessage(t *testing.T) {
-	var m tea.Model = New("/repo", time.Second, false)
+	var m tea.Model = New("/repo", time.Second, false, nil, "")
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	m, _ = m.Update(refreshedMsg{y: fixture()})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -121,7 +121,7 @@ func TestDetailViewShowsAttentionMessage(t *testing.T) {
 // A refresh error must not blank a good snapshot — a transient `bd` failure
 // should degrade to a footer message, not an empty dashboard.
 func TestRefreshErrorKeepsLastSnapshot(t *testing.T) {
-	var m tea.Model = New("/repo", time.Second, false)
+	var m tea.Model = New("/repo", time.Second, false, nil, "")
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	m, _ = m.Update(refreshedMsg{y: fixture()})
 	m, _ = m.Update(refreshedMsg{err: errBoom{}})
@@ -139,7 +139,7 @@ type errBoom struct{}
 func (errBoom) Error() string { return "boom" }
 
 func TestViewSurvivesEmptyYard(t *testing.T) {
-	var m tea.Model = New("/repo", time.Second, false)
+	var m tea.Model = New("/repo", time.Second, false, nil, "")
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m, _ = m.Update(refreshedMsg{y: &yard.Yard{Root: "/repo"}})
 	if out := m.View(); out == "" {
@@ -153,7 +153,7 @@ func TestViewSurvivesEmptyYard(t *testing.T) {
 
 // A narrow terminal must not panic the column arithmetic.
 func TestViewSurvivesTinyTerminal(t *testing.T) {
-	var m tea.Model = New("/repo", time.Second, false)
+	var m tea.Model = New("/repo", time.Second, false, nil, "")
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 20, Height: 5})
 	m, _ = m.Update(refreshedMsg{y: fixture()})
 	_ = m.View()
