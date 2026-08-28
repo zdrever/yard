@@ -1,0 +1,166 @@
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/mattn/go-runewidth"
+
+	"github.com/zachdrever/yard/internal/ui"
+	"github.com/zachdrever/yard/internal/yard"
+)
+
+// sessionCol is the display column at which the SESSION cell begins, for
+// every line printPlain emits. It is computed from the same constants
+// printPlain lays rows out with, rather than hardcoded, so this test tracks
+// internal/ui's shared widths instead of pinning a number that would go
+// stale the moment those constants change.
+const sessionCol = ui.LaneStatusW + len(ui.LaneGap) + ui.LanePlainBranchW + len(ui.LaneGap) + ui.LaneGitW + len(ui.LaneGap)
+
+// testYard builds a small *yard.Yard covering the cases that used to break
+// --plain's column alignment: a normal lane with a git-ahead/behind cell, the
+// default branch's own lane (whose GIT cell is a bare em dash), and a lane
+// with no git state and no session at all.
+func testYard() *yard.Yard {
+	return &yard.Yard{
+		Root: "/repo",
+		Lanes: []yard.Lane{
+			{
+				Branch:   "feat/widget",
+				Sessions: []yard.Session{{Name: "widget-session", Status: "busy"}},
+				Beads:    []yard.Bead{{ID: "a.1", Priority: 1, Status: "open"}},
+				Git:      &yard.GitState{Base: "main", Ahead: 3, Behind: 1, Dirty: true},
+			},
+			{
+				Branch: "main",
+				Git:    &yard.GitState{Base: "main", IsBase: true},
+			},
+			{
+				Branch: "chore/cleanup",
+				Git:    nil,
+			},
+		},
+	}
+}
+
+// column checks that line's SESSION cell begins exactly at sessionCol display
+// columns in, and that the text right after it starts with wantSession. It
+// is the alignment assertion this test is built around: printPlain used to
+// pad with %-Ns, which counts runes rather than columns, so a wide rune in
+// an earlier cell could shear every column after it without any substring
+// assertion ever catching it.
+func column(t *testing.T, line, wantSession string) {
+	t.Helper()
+	prefix := runewidth.Truncate(line, sessionCol, "")
+	if w := runewidth.StringWidth(prefix); w != sessionCol {
+		t.Fatalf("line %q: prefix width = %d, want %d", line, w, sessionCol)
+	}
+	rest := line[len(prefix):]
+	if !strings.HasPrefix(rest, wantSession) {
+		t.Fatalf("line %q: session cell = %q, want prefix %q", line, rest, wantSession)
+	}
+}
+
+func TestPrintPlainAlignsSessionColumn(t *testing.T) {
+	y := testYard()
+
+	var buf bytes.Buffer
+	printPlain(&buf, y)
+	lines := strings.Split(buf.String(), "\n")
+
+	// lines[0] is "yard: <root>", lines[1] is blank, lines[2] is the header,
+	// then one line per lane.
+	column(t, lines[2], "SESSION")
+	column(t, lines[3], "widget-session")
+	column(t, lines[4], "-") // the default-branch lane: em dash in GIT, no session
+	column(t, lines[5], "-") // no git state, no session
+}
+
+// TestPrintPlainMultiOneHeadingPerRepo pins the multi-repo --plain shape
+// (decision 9/11): printPlainMulti reuses printPlain's own "yard: <root>"
+// opening line as the per-repo group header, in repo order, rather than
+// inventing a second heading style. Regression coverage for the boundary
+// between repos matters here too, since a missing blank line would run one
+// repo's "N untagged open beads" straight into the next repo's heading.
+func TestPrintPlainMultiOneHeadingPerRepo(t *testing.T) {
+	m := &yard.Multi{Repos: []*yard.Yard{
+		testYard(),
+		{Root: "/other-repo"},
+	}}
+	m.Repos[0].Root = "/repo-a"
+
+	var buf bytes.Buffer
+	printPlainMulti(&buf, m)
+	lines := strings.Split(buf.String(), "\n")
+
+	var headings []string
+	for _, l := range lines {
+		if strings.HasPrefix(l, "yard: ") {
+			headings = append(headings, l)
+		}
+	}
+	want := []string{"yard: /repo-a", "yard: /other-repo"}
+	if len(headings) != len(want) {
+		t.Fatalf("headings = %v, want %v", headings, want)
+	}
+	for i, h := range headings {
+		if h != want[i] {
+			t.Fatalf("heading[%d] = %q, want %q", i, h, want[i])
+		}
+	}
+
+	// The boundary between repos: the first repo's own trailing summary line,
+	// then exactly one blank separator, then the second repo's heading.
+	joined := buf.String()
+	sep := "\n0 untagged open beads\n\nyard: /other-repo\n"
+	if !strings.Contains(joined, sep) {
+		t.Fatalf("output missing expected repo boundary %q; got:\n%s", sep, joined)
+	}
+}
+
+// TestPrintPlainSingleRepoUnchanged confirms printPlain on its own — the path
+// --plain (without --all-repos) still takes — emits exactly one heading and
+// nothing from the multi-repo separator logic, i.e. adding printPlainMulti
+// left the single-repo shape untouched.
+func TestPrintPlainSingleRepoUnchanged(t *testing.T) {
+	var buf bytes.Buffer
+	printPlain(&buf, testYard())
+	out := buf.String()
+
+	if n := strings.Count(out, "yard: "); n != 1 {
+		t.Fatalf("got %d \"yard: \" headings, want 1:\n%s", n, out)
+	}
+	if !strings.HasPrefix(out, "yard: /repo\n") {
+		t.Fatalf("output does not open with the expected heading:\n%s", out)
+	}
+}
+
+// TestPrintPlainAlignsSessionColumnEastAsianWidth re-runs the same alignment
+// assertions with go-runewidth's EastAsianWidth condition flipped on, which
+// is exactly the condition under which the em dash GitCell renders for the
+// default branch's lane measures two display columns instead of one. The
+// old code padded with %-12s, which counts runes rather than columns, so
+// under this condition it would leave that row's SESSION cell one column
+// short of every other row's. --plain had no coverage of this at all.
+func TestPrintPlainAlignsSessionColumnEastAsianWidth(t *testing.T) {
+	if w := runewidth.StringWidth("—"); w != 1 {
+		t.Fatalf("em dash width under default condition = %d, want 1 (test assumption is stale)", w)
+	}
+	defer func() { runewidth.DefaultCondition.EastAsianWidth = false }()
+	runewidth.DefaultCondition.EastAsianWidth = true
+	if w := runewidth.StringWidth("—"); w != 2 {
+		t.Fatalf("em dash width under EastAsianWidth = %d, want 2 (this module's go-runewidth no longer treats U+2014 as ambiguous — the mechanism this test relies on is gone)", w)
+	}
+
+	y := testYard()
+
+	var buf bytes.Buffer
+	printPlain(&buf, y)
+	lines := strings.Split(buf.String(), "\n")
+
+	column(t, lines[2], "SESSION")
+	column(t, lines[3], "widget-session")
+	column(t, lines[4], "-")
+	column(t, lines[5], "-")
+}

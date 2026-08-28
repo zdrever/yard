@@ -2,6 +2,9 @@ package yard
 
 import (
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
@@ -100,7 +103,7 @@ func TestBeadsJoinByBranchMetadata(t *testing.T) {
 		{ID: "b-5", Status: "open", Metadata: Metadata{"branch": ""}},
 	}
 
-	y := join("/repo", worktrees, nil, beads)
+	y := join("/repo", worktrees, nil, &Snapshot{Beads: beads})
 
 	var laneA *Lane
 	for i := range y.Lanes {
@@ -150,6 +153,58 @@ func TestMetadataAcceptsObjectAndString(t *testing.T) {
 	}
 }
 
+func TestBlockedByFiltersToBlocksType(t *testing.T) {
+	cases := []struct {
+		name, input string
+		want        []string
+	}{
+		{
+			"blocks entry surfaces",
+			`{"dependencies":[{"depends_on_id":"proj.1","type":"blocks"}]}`,
+			[]string{"proj.1"},
+		},
+		{
+			"parent-child entry is excluded",
+			`{"dependencies":[{"depends_on_id":"proj.1","type":"parent-child"}]}`,
+			nil,
+		},
+		{
+			"other relationship types are excluded",
+			`{"dependencies":[{"depends_on_id":"proj.1","type":"related"},{"depends_on_id":"proj.2","type":"discovered-from"}]}`,
+			nil,
+		},
+		{
+			"mixed entries keep only blocks, in order",
+			`{"dependencies":[{"depends_on_id":"proj.1","type":"parent-child"},{"depends_on_id":"proj.2","type":"blocks"},{"depends_on_id":"proj.3","type":"blocks"}]}`,
+			[]string{"proj.2", "proj.3"},
+		},
+		{
+			// bd's JSON omits the dependencies key entirely when a bead has
+			// none — this must decode cleanly rather than erroring.
+			"absent dependencies key decodes to nil",
+			`{}`,
+			nil,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var b Bead
+			if err := json.Unmarshal([]byte(c.input), &b); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			got := b.BlockedBy()
+			if len(got) != len(c.want) {
+				t.Fatalf("BlockedBy() = %v, want %v", got, c.want)
+			}
+			for i := range got {
+				if got[i] != c.want[i] {
+					t.Errorf("BlockedBy()[%d] = %q, want %q", i, got[i], c.want[i])
+				}
+			}
+		})
+	}
+}
+
 func TestLaneStatusPrefersAttention(t *testing.T) {
 	l := Lane{Sessions: []Session{
 		{Name: "a", Status: "busy"},
@@ -182,6 +237,54 @@ func TestSortLanesPutsUrgentFirst(t *testing.T) {
 		if lanes[i].Branch != w {
 			t.Fatalf("order = %v, want %v", branches(lanes), want)
 		}
+	}
+}
+
+// BuildFrom exists so the TUI can re-join fresh sessions and worktrees on its
+// fast tick without re-reading the whole tracker every time. This proves that
+// path really is tracker-free: with a `bd` on PATH that always fails,
+// BuildFrom still succeeds while Build still fails, so a fast tick does not
+// pay for a subprocess over the whole beads database.
+func TestBuildFromDoesNotShellOutToTracker(t *testing.T) {
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init")
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "bd")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write bd stub: %v", err)
+	}
+	t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	y, err := BuildFrom(repo, &Snapshot{Beads: []Bead{{ID: "b-1", Status: "open"}}})
+	if err != nil {
+		t.Fatalf("BuildFrom with a snapshot should not call bd, got: %v", err)
+	}
+	found := false
+	for _, b := range y.Untagged {
+		if b.ID == "b-1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("b-1 should be untagged, got %+v", y.Untagged)
+	}
+
+	if _, err := BuildFrom(repo, nil); err != nil {
+		t.Fatalf("BuildFrom with a nil snapshot should succeed with no beads, got: %v", err)
+	}
+
+	if _, err := Build(repo, false); err == nil {
+		t.Fatal("Build should still read the tracker, so a failing bd must fail it")
 	}
 }
 

@@ -22,9 +22,18 @@ import (
 // ^X^E; --release-key changes it.
 const DefaultReleaseKey = "ctrl+x"
 
-type termOutputMsg struct{}
+// Both messages carry the *term.Terminal they came from, so a stale message
+// from a terminal stopTerm already retired can be told apart from one about
+// the live child. A retired terminal cannot be garbage-collected and have its
+// address reused while a message naming it is still in flight, because the
+// waitForTerm closure below holds its own reference to it — so comparing
+// pointers is sound.
+type termOutputMsg struct{ t *term.Terminal }
 
-type termExitedMsg struct{ err error }
+type termExitedMsg struct {
+	t   *term.Terminal
+	err error
+}
 
 // waitForTerm blocks until the child redraws or exits. Re-armed after each
 // output message so the pane keeps following the child.
@@ -32,10 +41,10 @@ func waitForTerm(t *term.Terminal) tea.Cmd {
 	return func() tea.Msg {
 		select {
 		case <-t.Dirty():
-			return termOutputMsg{}
+			return termOutputMsg{t: t}
 		case <-t.Done():
 			_, err := t.Exited()
-			return termExitedMsg{err: err}
+			return termExitedMsg{t: t, err: err}
 		}
 	}
 }

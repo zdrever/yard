@@ -64,7 +64,7 @@ func New(cmd *exec.Cmd, w, h int) (*Terminal, error) {
 		done:  make(chan struct{}),
 	}
 
-	go t.pump()
+	go t.pump(ptmx)
 	go t.drainReplies(ptmx)
 	return t, nil
 }
@@ -95,12 +95,17 @@ func (t *Terminal) drainReplies(ptmx *os.File) {
 }
 
 // pump copies pty output into the emulator until the child exits.
-func (t *Terminal) pump() {
+//
+// ptmx is captured once, rather than read from t.ptmx on each iteration, for
+// the same reason drainReplies takes its own copy: Close sets t.ptmx to nil
+// while this loop may still be inside Read, and a nil *os.File deref there
+// would surface as a phantom error on a perfectly normal close.
+func (t *Terminal) pump(ptmx *os.File) {
 	defer close(t.done)
 
 	buf := make([]byte, 32*1024)
 	for {
-		n, err := t.ptmx.Read(buf)
+		n, err := ptmx.Read(buf)
 		if n > 0 {
 			t.mu.Lock()
 			_, _ = t.emu.Write(buf[:n])
@@ -111,8 +116,11 @@ func (t *Terminal) pump() {
 			t.mu.Lock()
 			t.exited = true
 			// A closed pty reports EIO on Linux and EOF on macOS once the
-			// child is gone; neither is a real failure worth surfacing.
-			if !errors.Is(err, io.EOF) && !isPtyClosed(err) {
+			// child is gone; neither is a real failure worth surfacing. A
+			// read that was in flight when Close ran can also return
+			// os.ErrClosed straight from the fd layer — that is our own
+			// Close, not the child's departure, so it is equally clean.
+			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) && !isPtyClosed(err) {
 				t.err = err
 			}
 			t.mu.Unlock()

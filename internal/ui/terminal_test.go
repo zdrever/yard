@@ -15,9 +15,9 @@ import (
 // whole key path from Bubble Tea through the pty and back to the screen.
 func termModel(t *testing.T, cmd ...string) tea.Model {
 	t.Helper()
-	var m tea.Model = New(t.TempDir(), time.Hour, false, cmd, "")
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: cmd})
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m, _ = m.Update(refreshedMsg{y: fixture()})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
 	return m
 }
@@ -112,7 +112,12 @@ func TestOtherTabsStillWorkWithTerminalOpen(t *testing.T) {
 
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("1")})
-	if !strings.Contains(m.View(), "feat/manifest-run-sheet") {
+	// A prefix, not the full name: at this model's Width: 80 the GIT column
+	// narrows BRANCH enough that "feat/manifest-run-sheet" is legitimately
+	// truncated to "feat/manifest-run…". This assertion only needs to prove
+	// the lanes view still renders while the terminal child is open — the
+	// full branch name was only ever a convenient proxy for that.
+	if !strings.Contains(m.View(), "feat/manifest-run") {
 		t.Errorf("lanes view should still render, got:\n%s", m.View())
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
@@ -123,9 +128,9 @@ func TestOtherTabsStillWorkWithTerminalOpen(t *testing.T) {
 
 // A terminal tab opened with no command configured must not spawn anything.
 func TestNoTerminalCommandIsInert(t *testing.T) {
-	var m tea.Model = New(t.TempDir(), time.Hour, false, nil, "")
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m, _ = m.Update(refreshedMsg{y: &yard.Yard{Root: "/repo"}})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(&yard.Yard{Root: "/repo"})})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
 	if m.(Model).term != nil {
 		t.Error("no command configured should mean no child process")
@@ -177,9 +182,9 @@ func TestDrawCursorPreservesStyling(t *testing.T) {
 }
 
 func TestReleaseKeyIsConfigurable(t *testing.T) {
-	var m tea.Model = New(t.TempDir(), time.Hour, false, []string{"cat"}, "ctrl+q")
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}, ReleaseKey: "ctrl+q"})
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m, _ = m.Update(refreshedMsg{y: fixture()})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
 	defer func() { cleanup(m) }()
 
@@ -222,10 +227,10 @@ func TestFreshCommandStripsResumeFlags(t *testing.T) {
 
 // R must start the child without the resume flags; r must keep them.
 func TestFreshRestartDropsResumeFlags(t *testing.T) {
-	var m tea.Model = New(t.TempDir(), time.Hour, false,
-		[]string{"sh", "-c", "sleep 5"}, "")
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour,
+		TermCommand: []string{"sh", "-c", "sleep 5"}})
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m, _ = m.Update(refreshedMsg{y: fixture()})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
 	defer func() { cleanup(m) }()
 
@@ -248,13 +253,176 @@ func TestFreshRestartDropsResumeFlags(t *testing.T) {
 
 // R on a dashboard tab must not disturb the terminal.
 func TestFreshRestartOnlyAppliesToTerminalTab(t *testing.T) {
-	var m tea.Model = New(t.TempDir(), time.Hour, false, []string{"sh", "-c", "sleep 5"}, "")
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"sh", "-c", "sleep 5"}})
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	m, _ = m.Update(refreshedMsg{y: fixture()})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
 	defer func() { cleanup(m) }()
 
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("R")})
 	if m.(Model).term != nil {
 		t.Error("R on the Lanes tab should not spawn a terminal")
+	}
+}
+
+// A message from a terminal stopTerm already retired must not overwrite the
+// state of the terminal that replaced it. This is the shape that reproduced
+// the defect: stopTerm closes the old terminal while its waitForTerm
+// goroutine is still armed on it, and that goroutine's eventual
+// termExitedMsg used to land unconditionally on whatever startTerm had just
+// focused.
+func TestStaleExitMessageDoesNotDisturbLiveTerminal(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	if cmd == nil {
+		t.Fatal("opening the tab should arm a waiter")
+	}
+
+	// Run the waiter for terminal #1 on its own goroutine so it is genuinely
+	// armed and blocking, the way Bubble Tea actually runs commands. cat's own
+	// startup can dirty the screen once before anything else happens, so the
+	// goroutine re-arms on its own termOutputMsg (bypassing Update, which
+	// would otherwise apply the very fix under test) until it sees the exit.
+	msgCh := make(chan tea.Msg, 4)
+	go func() {
+		armed := cmd
+		for {
+			msg := armed()
+			msgCh <- msg
+			out, ok := msg.(termOutputMsg)
+			if !ok {
+				return
+			}
+			armed = waitForTerm(out.t)
+		}
+	}()
+
+	// stopTerm closes terminal #1 while the goroutine above is still parked
+	// in its select on Dirty/Done.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+
+	var exited termExitedMsg
+	found := false
+	deadline := time.After(5 * time.Second)
+	for !found {
+		select {
+		case msg := <-msgCh:
+			if e, ok := msg.(termExitedMsg); ok {
+				exited, found = e, true
+			}
+		case <-deadline:
+			t.Fatal("the retired terminal's waiter never returned a termExitedMsg")
+		}
+	}
+
+	m, _ = m.Update(exited)
+
+	if !m.(Model).termFocus {
+		t.Error("a stale exit message should not have cleared focus from the live terminal")
+	}
+	if m.(Model).termErr != nil {
+		t.Errorf("a stale exit message should not have set termErr, got %v", m.(Model).termErr)
+	}
+	if m.(Model).term == nil {
+		t.Error("the live terminal should still be set")
+	}
+
+	// The matching half: a stale termOutputMsg must not re-arm a waiter for
+	// the retired terminal either, or duplicate waiters accumulate across
+	// restarts.
+	if _, staleCmd := m.Update(termOutputMsg{t: exited.t}); staleCmd != nil {
+		t.Error("a stale termOutputMsg must not re-arm a waiter")
+	}
+}
+
+// Driven through several restarts, no message from a retired terminal should
+// ever be mistaken for one about the terminal currently on screen. Before the
+// identity fix, applying those stale messages actually corrupted the model 4
+// times across 5 restarts, clearing termFocus from a live, unexited child.
+func TestNoSpuriousExitsAcrossRepeatedRestarts(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	// A small event loop mirroring how Bubble Tea actually runs commands:
+	// every returned cmd runs on its own goroutine, and whatever it returns
+	// is fed back into Update.
+	msgCh := make(chan tea.Msg, 32)
+	run := func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		go func() {
+			if msg := c(); msg != nil {
+				msgCh <- msg
+			}
+		}()
+	}
+	run(cmd)
+
+	spurious := 0
+	// drain feeds every message that arrives within window back into Update,
+	// re-arming whatever cmd comes back. It is bounded rather than counted,
+	// since a restart can leave more than one waiter racing to report.
+	//
+	// spurious counts effect, not delivery: a termExitedMsg can legitimately
+	// be delivered for a terminal that is still alive and unexited (Dirty and
+	// Done are both ready on a freshly re-armed waiter, so select can pick
+	// either), and Update is supposed to shrug that off. What must never
+	// happen is that message actually changing the model for the worse, so
+	// this snapshots termFocus/termErr for exactly that case before Update
+	// runs and only counts it if the stale message got through anyway.
+	drain := func(window time.Duration) {
+		deadline := time.After(window)
+		for {
+			select {
+			case msg := <-msgCh:
+				var checkEffect, focusBefore, errNilBefore bool
+				if _, ok := msg.(termExitedMsg); ok {
+					if mm := m.(Model); mm.term != nil {
+						if exited, _ := mm.term.Exited(); !exited {
+							checkEffect = true
+							focusBefore = mm.termFocus
+							errNilBefore = mm.termErr == nil
+						}
+					}
+				}
+				m, cmd = m.Update(msg)
+				if checkEffect {
+					after := m.(Model)
+					if (focusBefore && !after.termFocus) || (errNilBefore && after.termErr != nil) {
+						spurious++
+					}
+				}
+				run(cmd)
+			case <-deadline:
+				return
+			}
+		}
+	}
+
+	for i := 0; i < 5; i++ {
+		drain(50 * time.Millisecond)
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
+		m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+		run(cmd)
+	}
+	// A longer final drain to catch any retired waiter still in flight.
+	drain(1 * time.Second)
+
+	if spurious != 0 {
+		t.Errorf("got %d spurious termExitedMsg deliveries across 5 restarts, want 0", spurious)
+	}
+	if !m.(Model).termFocus {
+		t.Error("termFocus should be true after the last restart")
+	}
+	if m.(Model).termErr != nil {
+		t.Errorf("termErr should be nil after the last restart, got %v", m.(Model).termErr)
 	}
 }

@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -19,14 +19,16 @@ import (
 
 func main() {
 	var (
-		asJSON   = flag.Bool("json", false, "print the joined view as JSON and exit")
-		plain    = flag.Bool("plain", false, "print a one-shot table instead of starting the TUI")
-		closed   = flag.Bool("closed", false, "include closed beads")
-		dir      = flag.String("C", "", "run as if yard was started in this directory")
-		interval = flag.Duration("interval", 5*time.Second, "how often the TUI refreshes")
-		termCmd  = flag.String("term", "claude --agent yard --continue", "command run in the Terminal tab (empty to use $SHELL)")
-		relKey   = flag.String("release-key", ui.DefaultReleaseKey, "chord that takes focus back from the Terminal tab")
-		version  = flag.Bool("version", false, "print version and exit")
+		asJSON       = flag.Bool("json", false, "print the joined view as JSON and exit")
+		plain        = flag.Bool("plain", false, "print a one-shot table instead of starting the TUI")
+		closed       = flag.Bool("closed", false, "include closed beads")
+		allRepos     = flag.Bool("all-repos", false, "show every repo discovered from live session cwds, grouped, instead of just this one")
+		dir          = flag.String("C", "", "run as if yard was started in this directory")
+		interval     = flag.Duration("interval", ui.DefaultInterval, "how often the TUI re-reads sessions and worktrees")
+		slowInterval = flag.Duration("slow-interval", ui.DefaultSlowInterval, "how often the TUI re-reads beads")
+		termCmd      = flag.String("term", "claude --agent yard --continue", "command run in the Terminal tab (empty to use $SHELL)")
+		relKey       = flag.String("release-key", ui.DefaultReleaseKey, "chord that takes focus back from the Terminal tab")
+		version      = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
 
@@ -45,6 +47,10 @@ func main() {
 
 	// The one-shot modes build once and exit; the TUI owns its own refresh.
 	if *asJSON || *plain {
+		if *allRepos {
+			runAllRepos(cwd, *closed, *asJSON)
+			return
+		}
 		y, err := yard.Build(cwd, *closed)
 		if err != nil {
 			fail(err)
@@ -57,12 +63,20 @@ func main() {
 			}
 			return
 		}
-		printPlain(y)
+		printPlain(os.Stdout, y)
 		return
 	}
 
 	p := tea.NewProgram(
-		ui.New(cwd, *interval, *closed, terminalCommand(*termCmd), *relKey),
+		ui.New(ui.Config{
+			Dir:           cwd,
+			Interval:      *interval,
+			SlowInterval:  *slowInterval,
+			IncludeClosed: *closed,
+			AllRepos:      *allRepos,
+			TermCommand:   terminalCommand(*termCmd),
+			ReleaseKey:    *relKey,
+		}),
 		tea.WithAltScreen(),
 	)
 	if _, err := p.Run(); err != nil {
@@ -70,11 +84,28 @@ func main() {
 	}
 }
 
+// plainLaneRow lays one lane across the lane-table column widths shared with
+// the TUI. --plain and the TUI render the same table, so the widths are read
+// from internal/ui rather than restated here: a hardcoded copy is how the GIT
+// column's width came to exist twice.
+//
+// ui.Cell, not fmt's %-Ns: %-Ns counts runes, and the em dash GitCell renders
+// for the default branch's lane is one rune but not necessarily one column.
+func plainLaneRow(status, branch, git, session, beads string) string {
+	return strings.Join([]string{
+		ui.Cell(status, ui.LaneStatusW),
+		ui.Cell(branch, ui.LanePlainBranchW),
+		ui.Cell(git, ui.LaneGitW),
+		ui.Cell(session, ui.LaneSessionW),
+		beads,
+	}, ui.LaneGap)
+}
+
 // printPlain is the pre-TUI view: enough to read the join at a glance and to
 // keep yard useful in a pipe once the TUI exists.
-func printPlain(y *yard.Yard) {
-	fmt.Printf("yard: %s\n\n", y.Root)
-	fmt.Printf("%-11s  %-38s  %-26s  %s\n", "STATUS", "BRANCH", "SESSION", "BEADS")
+func printPlain(w io.Writer, y *yard.Yard) {
+	fmt.Fprintf(w, "yard: %s\n\n", y.Root)
+	fmt.Fprintln(w, plainLaneRow("STATUS", "BRANCH", "GIT", "SESSION", "BEADS"))
 	for _, l := range y.Lanes {
 		session := "-"
 		if p := l.Primary(); p != nil {
@@ -84,7 +115,7 @@ func printPlain(y *yard.Yard) {
 			if len(l.Sessions) > 1 {
 				suffix = fmt.Sprintf(" (+%d)", len(l.Sessions)-1)
 			}
-			session = truncate(p.Name, 26-len(suffix)) + suffix
+			session = ui.Truncate(p.Name, ui.LaneSessionW-len(suffix)) + suffix
 		}
 		// Only name the priorities actually present, so an empty lane reads as
 		// "0" rather than a row of zeroes.
@@ -96,14 +127,54 @@ func printPlain(y *yard.Yard) {
 			}
 		}
 		beads = strings.Join(parts, " ")
-		fmt.Printf("%-11s  %-38s  %-26s  %s\n", l.Status(), truncate(l.Branch, 38), session, beads)
+		fmt.Fprintln(w, plainLaneRow(l.Status(), l.Branch, ui.GitCell(l.Git), session, beads))
 	}
 
-	fmt.Printf("\n%d untagged open beads", len(y.Untagged))
+	fmt.Fprintf(w, "\n%d untagged open beads", len(y.Untagged))
 	if len(y.Orphans) > 0 {
-		fmt.Printf(", %d sessions outside any worktree", len(y.Orphans))
+		fmt.Fprintf(w, ", %d sessions outside any worktree", len(y.Orphans))
 	}
-	fmt.Println()
+	fmt.Fprintln(w)
+}
+
+// runAllRepos is the one-shot path for --all-repos --plain/--json (decision
+// 9). BuildAll can return partial success: some repos joined, one did not.
+// fail() would exit before printing anything, which would bury the repos that
+// DID join behind the one that failed — so a partial error goes to stderr
+// while whatever joined still reaches stdout, and the process exits non-zero
+// afterward so a script piping the output can tell a degraded run from a
+// clean one.
+func runAllRepos(dir string, closed, asJSON bool) {
+	multi, err := yard.BuildAll(dir, closed)
+	if multi == nil {
+		fail(err) // no repo joined at all — same failure shape as Build's
+	}
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if encErr := enc.Encode(multi); encErr != nil {
+			fail(encErr)
+		}
+	} else {
+		printPlainMulti(os.Stdout, multi)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "yard:", err)
+		os.Exit(1)
+	}
+}
+
+// printPlainMulti is --plain --all-repos: each repo's existing table in turn,
+// blank-line separated. printPlain already opens with "yard: <root>", which
+// *is* decision 11's per-repo group header — reused rather than inventing a
+// second heading style.
+func printPlainMulti(w io.Writer, m *yard.Multi) {
+	for i, y := range m.Repos {
+		if i > 0 {
+			fmt.Fprintln(w)
+		}
+		printPlain(w, y)
+	}
 }
 
 // terminalCommand resolves what the Terminal tab runs. The default is the
@@ -123,16 +194,6 @@ func terminalCommand(spec string) []string {
 		shell = "/bin/sh"
 	}
 	return []string{shell}
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	if n <= 1 {
-		return s[:n]
-	}
-	return s[:n-1] + "…"
 }
 
 func fail(err error) {

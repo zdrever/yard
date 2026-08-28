@@ -2,11 +2,13 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/zachdrever/yard/internal/term"
 	"github.com/zachdrever/yard/internal/yard"
@@ -36,12 +38,18 @@ func (t tab) String() string {
 // through the orchestrator agent, which keeps the dangerous surface in one
 // reviewable place and leaves the dashboard safe to leave running.
 type Model struct {
-	dir      string
-	interval time.Duration
-	closed   bool
+	dir          string
+	interval     time.Duration
+	slowInterval time.Duration
+	closed       bool
+	allRepos     bool
 
-	y   *yard.Yard
-	err error
+	// repos is the joined view, one entry per repository. Single-repo mode is
+	// the same code path with one element, not a separate one.
+	repos   []*yard.Yard
+	err     error
+	snap    *yard.MultiSnapshot
+	snapErr error
 
 	tab      tab
 	laneCur  int
@@ -65,40 +73,90 @@ type Model struct {
 	lastRefresh   time.Time
 }
 
-func New(dir string, interval time.Duration, includeClosed bool, termCmd []string, releaseKey string) Model {
+// DefaultInterval is the fast tick: cheap file and git reads.
+const DefaultInterval = 5 * time.Second
+
+// DefaultSlowInterval is the slow tick: the tracker read, which costs a
+// subprocess over the whole database and changes far less often.
+const DefaultSlowInterval = 30 * time.Second
+
+// Config is everything the Model needs at startup.
+type Config struct {
+	Dir           string
+	Interval      time.Duration // fast tick: sessions, attention, worktrees. Non-positive means use the default.
+	SlowInterval  time.Duration // slow tick: the tracker. Non-positive means use the default.
+	IncludeClosed bool
+	AllRepos      bool // show every repo a live session sits in, not just the startup one
+	TermCommand   []string
+	ReleaseKey    string
+}
+
+func New(cfg Config) Model {
 	ti := textinput.New()
 	ti.Prompt = "/"
 	ti.Placeholder = "filter beads"
 	ti.CharLimit = 80
 
+	// A non-positive duration reaches tea.Tick and fires immediately and
+	// forever, so both guards fall back to the default rather than only
+	// catching the zero value.
+	interval := cfg.Interval
+	if interval <= 0 {
+		interval = DefaultInterval
+	}
+	slowInterval := cfg.SlowInterval
+	if slowInterval <= 0 {
+		slowInterval = DefaultSlowInterval
+	}
+	releaseKey := cfg.ReleaseKey
 	if releaseKey == "" {
 		releaseKey = DefaultReleaseKey
 	}
 
 	return Model{
-		dir:        dir,
-		interval:   interval,
-		closed:     includeClosed,
-		filter:     ti,
-		termCmd:    termCmd,
-		releaseKey: releaseKey,
+		dir:          cfg.Dir,
+		interval:     interval,
+		slowInterval: slowInterval,
+		closed:       cfg.IncludeClosed,
+		allRepos:     cfg.AllRepos,
+		filter:       ti,
+		termCmd:      cfg.TermCommand,
+		releaseKey:   releaseKey,
 	}
 }
 
 // --- messages ---
 
 type refreshedMsg struct {
-	y   *yard.Yard
-	err error
+	multi *yard.Multi
+	// snap is the snapshot this join was built from, used to drop a result
+	// that a newer snapshot has already superseded.
+	snap *yard.MultiSnapshot
+	err  error
+}
+
+type snapshotMsg struct {
+	snap *yard.MultiSnapshot
+	err  error
 }
 
 type tickMsg time.Time
 
+type slowTickMsg time.Time
+
 func (m Model) refresh() tea.Cmd {
-	dir, closed := m.dir, m.closed
+	dir, snap := m.dir, m.snap
 	return func() tea.Msg {
-		y, err := yard.Build(dir, closed)
-		return refreshedMsg{y: y, err: err}
+		multi, err := yard.BuildAllFrom(dir, snap)
+		return refreshedMsg{multi: multi, snap: snap, err: err}
+	}
+}
+
+func (m Model) reload() tea.Cmd {
+	dir, closed, allRepos := m.dir, m.closed, m.allRepos
+	return func() tea.Msg {
+		snap, err := yard.LoadMultiSnapshot(dir, closed, allRepos)
+		return snapshotMsg{snap: snap, err: err}
 	}
 }
 
@@ -106,8 +164,12 @@ func (m Model) tick() tea.Cmd {
 	return tea.Tick(m.interval, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
+func (m Model) slowTick() tea.Cmd {
+	return tea.Tick(m.slowInterval, func(t time.Time) tea.Msg { return slowTickMsg(t) })
+}
+
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.refresh(), m.tick())
+	return tea.Batch(m.refresh(), m.reload(), m.tick(), m.slowTick())
 }
 
 // --- update ---
@@ -125,27 +187,79 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		return m, tea.Batch(m.refresh(), m.tick())
 
-	case refreshedMsg:
-		// Keep the previous snapshot on error so a transient `bd` failure
-		// blanks the error line rather than the whole dashboard.
-		if msg.err != nil {
-			m.err = msg.err
+	case slowTickMsg:
+		return m, tea.Batch(m.reload(), m.slowTick())
+
+	case snapshotMsg:
+		// An error no longer suppresses the result: both loaders report
+		// partial success, so one repo whose `bd` read failed must not freeze
+		// the other two.
+		m.snapErr = msg.err
+		// The guard is on Roots, not Repos. Repos is empty only when every
+		// repo failed, and discarding the snapshot for that would discard the
+		// discovered roots with it — leaving the fast tick to fall back to the
+		// startup repo alone, with no group headers, for the rest of the run.
+		// Roots is what that tick actually needs.
+		if msg.snap == nil || len(msg.snap.Roots) == 0 {
 			return m, nil
 		}
-		m.err = nil
-		m.y = msg.y
+		// A transient `bd` failure has always left the beads already on screen
+		// alone. A failing repo now arrives carrying git state and no beads,
+		// which would otherwise be adopted and blank them, so the same rule is
+		// applied one repo at a time: take the new git state, keep the beads.
+		// The restore is scoped to msg.snap.Failed, not to every repo whose
+		// fresh read is empty — a repo that succeeded and legitimately
+		// returned zero beads must keep its zero, not have its own previous
+		// list restored just because a different repo failed.
+		if msg.err != nil {
+			for root, fresh := range msg.snap.Repos {
+				if !msg.snap.Failed[root] {
+					continue // this repo answered; its result stands, empty or not
+				}
+				prev := m.snap.For(root)
+				if fresh != nil && len(fresh.Beads) == 0 && prev != nil && len(prev.Beads) > 0 {
+					fresh.Beads = prev.Beads
+				}
+			}
+		}
+		m.snap = msg.snap
+		return m, m.refresh()
+
+	case refreshedMsg:
+		// A join built from a snapshot the snapshot handler has since
+		// replaced is stale; that handler already issued its own refresh.
+		if msg.snap != m.snap {
+			return m, nil
+		}
+		m.err = msg.err
+		if msg.multi == nil || len(msg.multi.Repos) == 0 {
+			// Keep the previous view so a transient failure blanks the error
+			// line rather than the whole dashboard.
+			return m, nil
+		}
+		m.repos = msg.multi.Repos
 		m.lastRefresh = time.Now()
 		m.clampCursors()
 		return m, nil
 
 	case termOutputMsg:
-		// Re-arm so the pane keeps following the child.
-		if m.term != nil {
-			return m, waitForTerm(m.term)
+		// A retired terminal's waiter delivering its last output must not
+		// re-arm — that is how duplicate waiters accumulate across restarts.
+		// msg.t is never nil (waitForTerm never builds one that way), so once
+		// it matches m.term, m.term is provably non-nil too.
+		if msg.t != m.term {
+			return m, nil
 		}
-		return m, nil
+		// Re-arm so the pane keeps following the child.
+		return m, waitForTerm(m.term)
 
 	case termExitedMsg:
+		// A retired terminal's own exit must not land on whatever replaced
+		// it. msg.t is never nil here, so this also correctly rejects a
+		// stale message once m.term has been cleared to nil.
+		if msg.t != m.term {
+			return m, nil
+		}
 		m.termErr = msg.err
 		m.termFocus = false
 		return m, nil
@@ -226,7 +340,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.termErr = nil
 			return m, m.startTerm(false)
 		}
-		return m, m.refresh()
+		return m, tea.Batch(m.refresh(), m.reload())
 
 	case "R":
 		// A clean slate: the same command with its resume flags stripped. The
@@ -269,7 +383,11 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *Model) move(delta int) {
 	switch m.tab {
 	case tabLanes:
-		m.laneCur += delta
+		dir := 1
+		if delta < 0 {
+			dir = -1
+		}
+		m.selectLane(m.laneCur+delta, dir)
 	case tabBeads:
 		m.beadCur += delta
 	}
@@ -279,11 +397,59 @@ func (m *Model) move(delta int) {
 func (m *Model) set(v int) {
 	switch m.tab {
 	case tabLanes:
-		m.laneCur = v
+		// g/home ask for the first selectable row and so search forward; G/end
+		// ask for the last and so search backward from the clamped end.
+		dir := 1
+		if v > m.laneCur {
+			dir = -1
+		}
+		m.selectLane(v, dir)
 	case tabBeads:
 		m.beadCur = v
 	}
 	m.clampCursors()
+}
+
+// selectLane puts the lane cursor on target, snapping off a repo group header:
+// headers are rendered but never selectable, so a j that lands on one has to
+// keep going rather than stop. dir is the direction of travel, so a header is
+// stepped over in the direction the user was already moving; the ends of the
+// table fall back to the other direction, and a table of nothing but headers
+// (every repo empty) leaves the cursor at zero with nothing selected.
+func (m *Model) selectLane(target, dir int) {
+	rows := m.laneRows()
+	if len(rows) == 0 {
+		m.laneCur = 0
+		return
+	}
+	if target < 0 {
+		target = 0
+	}
+	if target >= len(rows) {
+		target = len(rows) - 1
+	}
+	if dir == 0 {
+		dir = 1
+	}
+	i := nextSelectableLane(rows, target, dir)
+	if i < 0 {
+		i = nextSelectableLane(rows, target, -dir)
+	}
+	if i < 0 {
+		i = 0
+	}
+	m.laneCur = i
+}
+
+// nextSelectableLane scans from i in direction dir for the first row that is
+// not a repo group header, or -1 if the scan runs off the end.
+func nextSelectableLane(rows []laneRow, i, dir int) int {
+	for ; i >= 0 && i < len(rows); i += dir {
+		if !rows[i].header {
+			return i
+		}
+	}
+	return -1
 }
 
 func (m *Model) clampCursors() {
@@ -299,29 +465,84 @@ func (m *Model) clampCursors() {
 		}
 		return v
 	}
-	if m.y == nil {
+	if len(m.repos) == 0 {
 		m.laneCur, m.beadCur = 0, 0
 		return
 	}
-	m.laneCur = clamp(m.laneCur, len(m.y.Lanes))
+	// A refresh can shrink the table under the cursor, or slide a header row
+	// beneath it, so clamping has to go through the same skip logic as a key.
+	m.selectLane(m.laneCur, 1)
 	m.beadCur = clamp(m.beadCur, len(m.visibleBeads()))
 }
 
-// visibleBeads is every open bead in the repo — lane-tagged and untagged
+// laneRow is one row of the Lanes table. Three kinds share one cursor index
+// space: a repo group header, a lane, and an orphan session's pseudo-lane row.
+type laneRow struct {
+	repo   int  // index into m.repos
+	lane   int  // index into that repo's Lanes, or -1
+	orphan int  // index into that repo's Orphans, or -1
+	header bool // a repo group header: rendered, never selectable
+}
+
+// laneRows flattens every repo into the Lanes table's row order: a group
+// header, then that repo's lanes, then its orphan pseudo-lane rows (decision
+// 8). Arithmetic over this order was previously spread across the cursor, the
+// renderer and the detail view; one list means adding a fourth row kind does
+// not mean finding all three again.
+//
+// Group headers appear only when there is more than one repo, so the
+// single-repo table renders byte-for-byte what it rendered before --all-repos
+// existed — which is what keeps the existing render tests meaningful evidence
+// that single-repo mode is untouched.
+func (m Model) laneRows() []laneRow {
+	group := len(m.repos) > 1
+	var rows []laneRow
+	for ri, y := range m.repos {
+		if group {
+			rows = append(rows, laneRow{repo: ri, lane: -1, orphan: -1, header: true})
+		}
+		for li := range y.Lanes {
+			rows = append(rows, laneRow{repo: ri, lane: li, orphan: -1})
+		}
+		for oi := range y.Orphans {
+			rows = append(rows, laneRow{repo: ri, lane: -1, orphan: oi})
+		}
+	}
+	return rows
+}
+
+// laneRowCount is the size of the lane cursor's index space, group header rows
+// included. It is not what the tab label counts — see laneCount.
+func (m Model) laneRowCount() int {
+	return len(m.laneRows())
+}
+
+// laneCount is what the Lanes tab label reports: the rows that stand for
+// something the user can select — real lanes plus orphan pseudo-lane rows.
+// Group headers are chrome and must not inflate it.
+func (m Model) laneCount() int {
+	n := 0
+	for _, y := range m.repos {
+		n += len(y.Lanes) + len(y.Orphans)
+	}
+	return n
+}
+
+// visibleBeads is every open bead across every repo — lane-tagged and untagged
 // alike — narrowed by the filter box. The beads tab is a browser over the
 // whole tracker, not just over what happens to be on a lane.
 func (m Model) visibleBeads() []beadRow {
-	if m.y == nil {
-		return nil
-	}
 	var rows []beadRow
-	for _, l := range m.y.Lanes {
-		for _, b := range l.Beads {
-			rows = append(rows, beadRow{Bead: b, Lane: l.Branch})
+	for _, y := range m.repos {
+		repo := filepath.Base(y.Root)
+		for _, l := range y.Lanes {
+			for _, b := range l.Beads {
+				rows = append(rows, beadRow{Bead: b, Lane: l.Branch, Repo: repo})
+			}
 		}
-	}
-	for _, b := range m.y.Untagged {
-		rows = append(rows, beadRow{Bead: b})
+		for _, b := range y.Untagged {
+			rows = append(rows, beadRow{Bead: b, Repo: repo})
+		}
 	}
 
 	q := strings.ToLower(strings.TrimSpace(m.filter.Value()))
@@ -330,8 +551,10 @@ func (m Model) visibleBeads() []beadRow {
 	}
 	var out []beadRow
 	for _, r := range rows {
+		// The repo name is in the haystack because "everything in
+		// conduit-tms" is the obvious query once the tab spans repos.
 		hay := strings.ToLower(strings.Join([]string{
-			r.ID, r.Title, r.Status, r.IssueType, r.Assignee, r.Lane,
+			r.ID, r.Title, r.Status, r.IssueType, r.Assignee, r.Lane, r.Repo,
 		}, " "))
 		if strings.Contains(hay, q) {
 			out = append(out, r)
@@ -343,12 +566,15 @@ func (m Model) visibleBeads() []beadRow {
 type beadRow struct {
 	yard.Bead
 	Lane string
+	// Repo is the owning repository's short name — the full path is already
+	// on the Lanes tab's group header, and a table column has no room for it.
+	Repo string
 }
 
 // --- view ---
 
 func (m Model) View() string {
-	if m.y == nil && m.err == nil {
+	if m.repos == nil && m.err == nil {
 		return "\n  loading…\n"
 	}
 
@@ -382,11 +608,11 @@ func (m Model) header() string {
 	tabs := []string{}
 	for _, t := range []tab{tabLanes, tabBeads, tabTerm} {
 		label := t.String()
-		if t == tabBeads && m.y != nil {
+		if t == tabBeads && len(m.repos) > 0 {
 			label = fmt.Sprintf("%s (%d)", label, len(m.visibleBeads()))
 		}
-		if t == tabLanes && m.y != nil {
-			label = fmt.Sprintf("%s (%d)", label, len(m.y.Lanes))
+		if t == tabLanes && len(m.repos) > 0 {
+			label = fmt.Sprintf("%s (%d)", label, m.laneCount())
 		}
 		if t == m.tab {
 			tabs = append(tabs, styTabActive.Render(label))
@@ -395,9 +621,15 @@ func (m Model) header() string {
 		}
 	}
 
+	// The startup repo names the yard; the rest are a count. Spelling every
+	// root out would push the tab strip off a normal terminal, and the Lanes
+	// tab's group headers already name them all.
 	root := ""
-	if m.y != nil {
-		root = shortenPath(m.y.Root)
+	if len(m.repos) > 0 {
+		root = shortenPath(m.repos[0].Root)
+		if n := len(m.repos) - 1; n > 0 {
+			root += fmt.Sprintf("  +%d %s", n, plural(n, "repo", "repos"))
+		}
 	}
 
 	line := strings.Join(tabs, "") + "  " + styFaint.Render(root)
@@ -408,28 +640,88 @@ func (m Model) header() string {
 }
 
 func (m Model) attentionCount() int {
-	if m.y == nil {
-		return 0
-	}
 	n := 0
-	for _, l := range m.y.Lanes {
+	for _, y := range m.repos {
+		n += attentionCountFor(y)
+	}
+	return n
+}
+
+// attentionCountFor is one repo's share of the attention badge, split out so
+// the Lanes tab's group header can report it per repo without re-deriving it.
+func attentionCountFor(y *yard.Yard) int {
+	n := 0
+	for _, l := range y.Lanes {
 		if l.NeedsAttention() {
+			n++
+		}
+	}
+	for _, s := range y.Orphans {
+		if s.Attention != nil {
 			n++
 		}
 	}
 	return n
 }
 
+// plural picks a noun form for a count. Small, but the alternative is a header
+// line that reads "+1 repos".
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+// footerSep joins the footer's fields. It is measured as well as rendered, so
+// it lives here rather than being spelled twice.
+const footerSep = " · "
+
+// footerErrMinW is the narrowest an error may be squeezed to. Below this the
+// message says nothing at all, and a footer running a few columns long beats a
+// footer that only ever reads "err…".
+const footerErrMinW = 24
+
 func (m Model) footer() string {
-	var parts []string
-	if m.err != nil {
-		parts = append(parts, styErr.Render("error: "+m.err.Error()))
-	}
+	var tail []string
 	if !m.lastRefresh.IsZero() {
-		parts = append(parts, styFaint.Render("updated "+agoPhrase(time.Since(m.lastRefresh))))
+		tail = append(tail, "updated "+agoPhrase(time.Since(m.lastRefresh)))
 	}
-	parts = append(parts, styFaint.Render("? help · q quit"))
-	return "\n" + strings.Join(parts, styFaint.Render(" · ")) + "\n"
+	tail = append(tail, "? help · q quit")
+
+	// errors.Join separates its messages with newlines and a multi-repo tick
+	// contributes one per failing repo, so an error reaches here multi-line.
+	// Left as-is it breaks the footer across rows and strands the tail on the
+	// last of them, so flatten first, then fit what the tail leaves.
+	var errs []string
+	for _, e := range []error{m.err, m.snapErr} {
+		if e != nil {
+			errs = append(errs, "error: "+flattenLines(e.Error()))
+		}
+	}
+	if n := len(errs); n > 0 && m.width > 0 {
+		budget := m.width - runewidth.StringWidth(strings.Join(tail, footerSep)) - n*runewidth.StringWidth(footerSep)
+		for i, e := range errs {
+			errs[i] = Truncate(e, max(footerErrMinW, budget/n))
+		}
+	}
+
+	// Styled only now: pad() and Truncate count display width, so the fitting
+	// above had to run on raw text.
+	parts := make([]string, 0, len(errs)+len(tail))
+	for _, e := range errs {
+		parts = append(parts, styErr.Render(e))
+	}
+	for _, t := range tail {
+		parts = append(parts, styFaint.Render(t))
+	}
+	return "\n" + strings.Join(parts, styFaint.Render(footerSep)) + "\n"
+}
+
+// flattenLines collapses a multi-line message onto one line. Used where a
+// value has to occupy exactly one row of the frame.
+func flattenLines(s string) string {
+	return strings.ReplaceAll(strings.TrimSpace(s), "\n", "; ")
 }
 
 func (m Model) helpView() string {

@@ -29,7 +29,41 @@ type Session struct {
 	// Attention is populated from the attention drop directory, not the
 	// registry. The registry's Status only distinguishes idle/busy/shell and
 	// cannot tell us a session is parked waiting on a human.
+	//
+	// The tag stays "-" on purpose: it stops a registry file being unmarshalled
+	// straight into this field, which would let a stray "attention" key in
+	// ~/.claude/sessions/*.json impersonate a real signal. MarshalJSON below
+	// serializes it on the way out regardless — the asymmetry is deliberate,
+	// see its comment.
 	Attention *Attention `json:"-"`
+}
+
+// sessionAttention is the --json shape of an outstanding attention signal. It
+// carries only what agents/yard.md documents and the plain renderer already
+// uses (the message, plus when it was raised) — SessionID and CWD are on the
+// parent Session already, and path is unexported so it never marshals.
+type sessionAttention struct {
+	Message string `json:"message"`
+	At      int64  `json:"at"`
+}
+
+// MarshalJSON serializes Attention onto the session even though its own tag
+// is "-". The two directions are not symmetric on purpose: a registry file
+// must never populate Attention on unmarshal (see the field comment), but
+// the --json dashboard output must carry it, or agents/yard.md's documented
+// contract — "sessions[].attention is the field that means a human is
+// blocked" — points at a field that never appears. A type alias avoids
+// recursing back into this method.
+func (s Session) MarshalJSON() ([]byte, error) {
+	type alias Session
+	out := struct {
+		alias
+		Attention *sessionAttention `json:"attention,omitempty"`
+	}{alias: alias(s)}
+	if s.Attention != nil {
+		out.Attention = &sessionAttention{Message: s.Attention.Message, At: s.Attention.At}
+	}
+	return json.Marshal(out)
 }
 
 // StatusAge is how long the session has been sitting in its current status.

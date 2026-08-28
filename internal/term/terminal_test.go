@@ -106,6 +106,40 @@ func TestCloseIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestCloseDoesNotReportAnError(t *testing.T) {
+	// A child that only writes intermittently doesn't reproduce the bug this
+	// guards against: pump sits blocked inside Read on the real fd and gets
+	// EOF/EIO from the pty itself, never touching the field Close just nilled.
+	// Only a child producing output continuously makes pump loop back into
+	// Read right as (or after) Close runs, which is what used to turn an
+	// ordinary shutdown into a reported error. Looping the close/assert cycle
+	// makes this a reliable sentinel rather than a coin flip.
+	for i := 0; i < 20; i++ {
+		term, err := New(exec.Command("sh", "-c", "while :; do echo tick; done"), 40, 10)
+		if err != nil {
+			t.Fatalf("iteration %d: start: %v", i, err)
+		}
+
+		if !waitFor(t, 5*time.Second, func() bool {
+			return strings.Contains(term.Render(), "tick")
+		}) {
+			t.Fatalf("iteration %d: child output never appeared; screen was:\n%s", i, term.Render())
+		}
+
+		term.Close()
+
+		select {
+		case <-term.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: pump never finished after Close", i)
+		}
+
+		if _, err := term.Exited(); err != nil {
+			t.Errorf("iteration %d: a normal close should not report an error, got %v", i, err)
+		}
+	}
+}
+
 func TestEncodeKeys(t *testing.T) {
 	cases := []struct {
 		name string

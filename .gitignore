@@ -19,3 +19,9 @@
 
 # Stray artifact: a nested tool run can leave an empty one behind.
 node_modules/
+
+# Per-worktree, per-machine env file. The beads-envrc pre-start hook in
+# .config/wt.toml writes an absolute, worktree-specific BEADS_DIR path into
+# this file; it must never be tracked or copied between worktrees (see the
+# matching exclude in .config/wt.toml's [step.copy-ignored]).
+.envrc

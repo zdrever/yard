@@ -19,8 +19,10 @@ func pad(s string, n int) string {
 	return s + strings.Repeat(" ", n-w)
 }
 
-// truncate shortens s to n display columns, marking the cut with an ellipsis.
-func truncate(s string, n int) string {
+// Truncate shortens s to n display columns, marking the cut with an
+// ellipsis. Exported so main.go's --plain table shares the TUI's
+// display-width arithmetic instead of fmt's %-Ns, which counts runes.
+func Truncate(s string, n int) string {
 	if n <= 0 {
 		return ""
 	}
@@ -32,6 +34,13 @@ func truncate(s string, n int) string {
 	}
 	return runewidth.Truncate(s, n-1, "") + "…"
 }
+
+// Cell fits s into exactly n display columns: truncated with an ellipsis when
+// it is too wide, right-padded when it is too narrow. One helper so the TUI
+// and --plain size cells the same way; fmt's %-Ns counts runes, not columns,
+// and the em dash GitCell renders for the default branch is one rune but not
+// necessarily one column.
+func Cell(s string, n int) string { return pad(Truncate(s, n), n) }
 
 // shortenPath replaces the home directory with ~ so paths fit a header line.
 func shortenPath(p string) string {

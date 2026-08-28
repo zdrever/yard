@@ -20,6 +20,7 @@ type Lane struct {
 	Worktree Worktree  `json:"worktree"`
 	Sessions []Session `json:"sessions"`
 	Beads    []Bead    `json:"beads"`
+	Git      *GitState `json:"git,omitempty"`
 }
 
 // Primary is the session that best represents the lane: one needing attention
@@ -98,29 +99,102 @@ type Yard struct {
 	Orphans []Session `json:"orphans"`
 }
 
+// Snapshot is the slow-moving half of the join: the sources that cost a
+// subprocess and rarely change between ticks. The TUI reloads it on its own,
+// slower cadence and re-joins the cheap sources against the copy it already
+// holds, so a tracker with hundreds of beads is not re-read every few seconds.
+// Slow per-repo state that later joins onto lanes belongs in here too.
+type Snapshot struct {
+	Beads []Bead              `json:"beads"`
+	Git   map[string]GitState `json:"git,omitempty"`
+}
+
 // Build assembles the joined view for the repository containing dir.
+//
+// Its signature is pinned (decision 3), but not its work: it loads the same
+// slow snapshot LoadSnapshot does — one bd list, one git sweep per repo
+// (decision 12) — so --plain and --json carry git state for free. It reuses
+// the worktrees loadFast already read rather than asking `git worktree list`
+// a second time.
 func Build(dir string, includeClosed bool) (*Yard, error) {
-	root, err := RepoRoot(dir)
+	root, worktrees, sessions, err := loadFast(dir)
 	if err != nil {
 		return nil, err
 	}
+	snap, err := loadSnapshot(dir, includeClosed, worktrees)
+	if err != nil {
+		return nil, err
+	}
+	return join(root, worktrees, sessions, snap), nil
+}
+
+// LoadSnapshot gathers the expensive, slow-tick sources for the repository
+// containing dir: the tracker, then per-lane git state. Beads load first —
+// a tracker failure fails the snapshot outright — but a worktree listing
+// failure must not: it just yields no git state, per decision 6.
+func LoadSnapshot(dir string, includeClosed bool) (*Snapshot, error) {
 	worktrees, err := LoadWorktrees(dir)
 	if err != nil {
-		return nil, err
+		worktrees = nil // decision 6: a git failure never fails the snapshot
 	}
-	sessions, err := LoadSessions()
-	if err != nil {
-		return nil, err
-	}
+	return loadSnapshot(dir, includeClosed, worktrees)
+}
+
+// loadSnapshot is the shared body of LoadSnapshot: it takes worktrees the
+// caller already resolved so a Build call does not spawn `git worktree list`
+// twice in a row.
+func loadSnapshot(dir string, includeClosed bool, worktrees []Worktree) (*Snapshot, error) {
 	beads, err := LoadBeads(dir, includeClosed)
 	if err != nil {
 		return nil, err
 	}
-	return join(root, worktrees, sessions, beads), nil
+	snap := &Snapshot{Beads: beads}
+	if worktrees != nil {
+		snap.Git = LoadGitStates(dir, worktrees)
+	}
+	return snap, nil
 }
 
-func join(root string, worktrees []Worktree, sessions []Session, beads []Bead) *Yard {
+// BuildFrom assembles the joined view from the cheap sources plus a snapshot
+// that was loaded earlier. A nil snapshot joins against no beads and no git
+// state, which is what the first paint does while the first tracker read is
+// still in flight.
+func BuildFrom(dir string, snap *Snapshot) (*Yard, error) {
+	root, worktrees, sessions, err := loadFast(dir)
+	if err != nil {
+		return nil, err
+	}
+	return join(root, worktrees, sessions, snap), nil
+}
+
+// loadFast gathers the sources cheap enough to re-read every fast tick:
+// registry files, attention signals, and `git worktree list`. No subprocess
+// here costs more than a git plumbing call.
+func loadFast(dir string) (root string, worktrees []Worktree, sessions []Session, err error) {
+	root, err = RepoRoot(dir)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	worktrees, err = LoadWorktrees(dir)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	sessions, err = LoadSessions()
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return root, worktrees, sessions, nil
+}
+
+func join(root string, worktrees []Worktree, sessions []Session, snap *Snapshot) *Yard {
 	y := &Yard{Root: root}
+
+	var beads []Bead
+	var git map[string]GitState
+	if snap != nil {
+		beads = snap.Beads
+		git = snap.Git
+	}
 
 	for _, wt := range worktrees {
 		if wt.Bare {
@@ -130,7 +204,11 @@ func join(root string, worktrees []Worktree, sessions []Session, beads []Bead) *
 		if branch == "" {
 			branch = "(detached) " + shortSHA(wt.Head)
 		}
-		y.Lanes = append(y.Lanes, Lane{Branch: branch, Worktree: wt})
+		lane := Lane{Branch: branch, Worktree: wt}
+		if state, ok := git[wt.Path]; ok {
+			lane.Git = &state
+		}
+		y.Lanes = append(y.Lanes, lane)
 	}
 
 	// Index only once the slice has stopped growing; pointers taken during the

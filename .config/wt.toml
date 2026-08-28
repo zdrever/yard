@@ -14,4 +14,8 @@ deps = "go mod download"
 beads-envrc = '''printf 'export BEADS_DIR=%s/.beads\n' $(realpath {{ worktree_path }}/../{{ repo }}) >> {{ worktree_path }}/.envrc && direnv allow {{ worktree_path }}'''
 
 [step.copy-ignored]
-exclude = [".beads/", ".dolt/"]
+# .envrc is per-worktree: the beads-envrc pre-start hook above writes an
+# absolute, worktree-specific BEADS_DIR path into it. Now that .envrc is
+# gitignored (see .gitignore), it would otherwise become eligible for
+# copy-ignored, which would point one worktree's BEADS_DIR at another tree.
+exclude = [".beads/", ".dolt/", ".envrc"]

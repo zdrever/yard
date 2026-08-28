@@ -159,10 +159,17 @@ yard -C /path/to/repo     # a specific repo
 yard --plain              # one-shot table, pipe-friendly
 yard --json               # the full join, for scripts and the agent
 yard --closed             # include closed beads
-yard --interval 2s        # refresh cadence (default 5s)
+yard --all-repos          # every repo discovered from live session cwds, grouped
+yard --interval 2s        # fast tick: sessions and worktrees (default 5s)
+yard --slow-interval 1m   # how often beads are re-read (default 30s)
 yard --term "$SHELL"      # what the Terminal tab runs
 yard --release-key ctrl+f # chord that leaves the Terminal tab
 ```
+
+`--all-repos` discovers repos from every live session's cwd (plus the one you
+started in), groups the Lanes tab by repo, and adds a REPO column to the
+Beads tab. The Terminal tab stays pinned to the repo you started in either
+way — it hosts one child process, not one per repo.
 
 ### Keys
 

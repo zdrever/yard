@@ -21,17 +21,31 @@ Always start from the joined view rather than assembling it yourself:
 yard --json                      # the whole join for the current repo
 yard --json -C /path/to/repo     # a specific repo
 yard --plain                     # the human-readable table
+yard --json --all-repos          # the join across every repo you have a session in
 ```
 
-The JSON gives you `lanes[]` (each with `branch`, `worktree`, `sessions[]`,
-`beads[]`), `untagged[]` — open beads with no lane, i.e. the pool you assign
-from — and `orphans[]`, sessions inside the repo but in no known worktree.
+`yard --json` is unchanged: `lanes[]` (each with `branch`, `worktree`,
+`sessions[]`, `beads[]`), `untagged[]` — open beads with no lane, i.e. the pool
+you assign from — and `orphans[]`, sessions inside the repo but in no known
+worktree, all still sit at the top level.
+
+`yard --json --all-repos` wraps that same shape rather than replacing it: the
+top level becomes `repos[]`, one element per repository, and each element is
+the ordinary per-repo object above (`root`, `lanes[]`, `untagged[]`,
+`orphans[]`). Reach for it when a lane you need to see is not in the repo you
+are standing in — a live session's cwd puts its repo in scope automatically,
+so this is how you see lanes elsewhere without `cd`-ing there yourself first.
+It exits non-zero when a repo fails to load and still prints the repos that
+did, naming the failures on stderr, so read the JSON on a non-zero exit rather
+than discarding a view that is merely incomplete.
 
 `lanes[].sessions[].status` is `idle`, `busy`, or `shell`. That distinguishes
 running from not-running but **cannot** tell you a session is stuck on a
 permission prompt. `sessions[].attention` is the field that means "a human is
 blocked": it is populated by the Notification hook, and it is what you report
-when the user asks what needs them.
+when the user asks what needs them. When present it is an object,
+`{message, at}` — `message` is the text to relay, `at` is unix millis of when
+it was raised; its absence means nothing is blocked.
 
 ## Tagging beads onto lanes
 

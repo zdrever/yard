@@ -34,7 +34,32 @@ type Bead struct {
 	DependentCount  int `json:"dependent_count"`
 	CommentCount    int `json:"comment_count"`
 
+	Dependencies []Dependency `json:"dependencies"`
+
 	Metadata Metadata `json:"metadata"`
+}
+
+// Dependency is one entry from `bd list --json`'s per-bead dependencies
+// array. It only decodes the two fields decision 7 needs to render a
+// "blocked by" list — not metadata or timestamps, and not the dependent's own
+// id, which bd list only ever gives as a count (DependentCount).
+type Dependency struct {
+	DependsOnID string `json:"depends_on_id"`
+	Type        string `json:"type"`
+}
+
+// BlockedBy returns the ids of every bead this one is blocked by, in the
+// order bd list returned them. Only "blocks" entries count: "parent-child" is
+// already shown via Parent, and other relationship types (e.g. "related",
+// "discovered-from") are not blockers.
+func (b Bead) BlockedBy() []string {
+	var ids []string
+	for _, d := range b.Dependencies {
+		if d.Type == "blocks" {
+			ids = append(ids, d.DependsOnID)
+		}
+	}
+	return ids
 }
 
 // Branch is the lane this bead is tagged onto, or "" if untagged.
