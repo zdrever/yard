@@ -105,7 +105,7 @@ go install github.com/zachdrever/yard@latest
 Or from a clone:
 
 ```bash
-go build -o ~/.local/bin/yard .
+make install    # builds into ~/.local/bin; override with BINDIR=/path
 ```
 
 ### The agents
