@@ -10,8 +10,10 @@ into lanes. See README.md for what it is and how it installs.
 - `internal/ui/` — Bubble Tea model and views. Reads `*yard.Yard`, renders it,
   mutates nothing.
 - `main.go` — flags, one-shot `--plain` / `--json` modes, TUI startup.
-- `agents/yard.md` — the orchestrator agent. Everything that writes lives
-  behind this.
+- `agents/yard.md` — the orchestrator agent. Every write the dashboard needs
+  — tagging, dispatch — lives behind this.
+- `agents/conductor.md` — the lane-session agent. Crewed lanes run it so they
+  report state to the orchestrator instead of being polled.
 - `internal/term/` — pty + VT emulator behind the Terminal tab. Knows nothing
   about lanes or beads.
 - `hooks/attention.sh` — Notification hook feeding the attention signal.

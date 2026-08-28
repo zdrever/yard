@@ -108,13 +108,16 @@ Or from a clone:
 go build -o ~/.local/bin/yard .
 ```
 
-### The orchestrator agent
+### The agents
 
-Agents are per-repo unless installed globally, and you will want this one
-everywhere:
+Agents are per-repo unless installed globally, and you will want both of
+these everywhere — `yard` is the orchestrator that writes on the dashboard's
+behalf, and `conductor` is what a lane's session runs so it radios the
+orchestrator instead of being polled:
 
 ```bash
 ln -s "$PWD/agents/yard.md" ~/.claude/agents/yard.md
+ln -s "$PWD/agents/conductor.md" ~/.claude/agents/conductor.md
 ```
 
 ### The attention hook

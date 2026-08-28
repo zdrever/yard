@@ -62,10 +62,18 @@ an agent does not have, so shell out to the terminal emulator:
 /usr/bin/osascript <<'END'
 tell application "Terminal"
   activate
-  do script "cd <worktree-path> && claude '/deliver <bead-id>'"
+  do script "cd <worktree-path> && claude --agent conductor '/deliver <bead-id>'"
 end tell
 END
 ```
+
+`--agent conductor` is what makes the lane radio the orchestrator instead of
+being polled (see `agents/conductor.md`). Check it resolves **before**
+crewing — `test -e ~/.claude/agents/conductor.md` — because a resolution
+failure happens inside the new window where nobody is reading. If it is
+missing, point the user at the README's symlink first; crewing a bare
+`claude` instead leaves a watch-only lane that looks identical to a crewed
+one in `yard --json`, so say so plainly if that is what you did.
 
 Two constraints:
 

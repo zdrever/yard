@@ -80,6 +80,33 @@ Guidance:
 - Do not attempt to write to the session sockets directly. `SendMessage` is
   the supported path; the socket layout is undocumented and will change.
 
+## Receiving conductor reports
+
+Lanes crewed with `claude --agent conductor` radio you instead of waiting to
+be polled. `agents/conductor.md`'s "Radio control" section owns the event
+vocabulary — a report kind added there needs its handling added here. The
+traffic, each kind with its own handling:
+
+- **Needs a human** — a checkpoint, escalation, gate failure, or question the
+  lane's Design does not answer. **Relay it; do not answer it.** Queue the
+  question for the user with the bead id and the first line of the report.
+  You never decide in the user's name, even when you are confident what they
+  would say — your reply to a conductor is a relay, and you label it as one.
+- **`working <bead>, N children out`** — the lane is fanning work out to
+  subagents. Its session will read `idle` and may trip the attention hook
+  while children fly; this report is what tells you that is *not* a stall.
+  Hold the what-do-you-need round trip while the fan-out report stands. It is
+  cleared by exactly three things: the fan-in call (`children landed`), a new
+  needs-a-human report, or the lane finishing. Silence far beyond what the
+  fanned-out work plausibly takes means the conductor likely died — that is
+  the one case where the round trip is worth it.
+- **Lane finished** — verify against `yard --json` and report it to the user
+  with the rest of the yard state.
+
+A lane running a bare `claude` sends nothing, so the polling inference —
+`idle` plus `attention` — remains the only signal for uncrewed lanes. Trust a
+conductor's report over that inference wherever you have one.
+
 ## Reporting to the human
 
 When asked for status, lead with what needs them, then what is moving, then
