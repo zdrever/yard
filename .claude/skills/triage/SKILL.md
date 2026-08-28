@@ -60,8 +60,14 @@ determined does not get a lease — investigate first or ask.
   a lane, whatever its priority. When work in one lane needs another lane's
   *shape* (not its merge), the departure signal is the leaseholder's radio
   call that the shape is stable — agree on that signal explicitly when the
-  lease is granted, and pre-stage the dependent lane (worktree cut, bead
-  tagged) so departure is immediate.
+  lease is granted, and pre-stage the dependent lane so departure is
+  immediate: tag the bead and agree the signal, nothing more. Cutting a
+  worktree takes seconds and there is nothing to save by doing it early — it
+  is cut, and the lane crewed, only once the signal fires (see the `lane`
+  skill's Tag and Open sections). The rule runs in reverse too: a worktree
+  with no live session, no in-flight bead, no commits ahead, and a clean
+  tree should not exist — see the `lane` skill's Retire section for the
+  check.
 - **Small independent work rides early.** Single-bead lanes on clear track
   (docs, tooling, leaf-file bugs) cost nothing to run alongside epics and
   clear the pool. Batch bugs that will *review well together* onto one train

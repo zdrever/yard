@@ -1,6 +1,6 @@
 ---
 name: lane
-description: Open, crew, or retire a yard lane — cut the branch and worktree, tag the bead that names its job, start the Claude session inside it, and tear the whole thing down once the work has landed. Use when the user says "hook up a train", "add a lane for <bead>", "get the trains rolling", "crew that lane", "remove <branch>", or "that lane is done".
+description: Open, crew, or retire a yard lane — tag the bead that names its job, then cut the branch and worktree and start the Claude session inside it together at departure, and tear the whole thing down once the work has landed. Use when the user says "hook up a train", "add a lane for <bead>", "get the trains rolling", "crew that lane", "remove <branch>", or "that lane is done".
 ---
 
 # lane
@@ -12,24 +12,18 @@ slug, so they read as the same thing everywhere.
 `agents/yard.md` covers reading lane state, tagging, and dispatching. This
 skill is the lifecycle: how a lane comes into being and how it goes away.
 
-## Open
-
-```bash
-wt switch --create feat/<slug> --yes
-```
-
-`--yes` is not optional from an agent. The project's pre-start hooks shell out
-(`go mod download`, and the `.envrc` that points `BEADS_DIR` at the main
-worktree's database) and wt wants approval for both. Without the flag it fails
-with `Cannot prompt for approval in non-interactive environment`.
-
-Name the branch after the work, not the bead: `feat/tui-cockpit`, not
-`feat/yard-gcm`. The bead id lives in the tag, and bead ids do not belong in
-branch-adjacent prose that ends up in commits or PRs.
-
 ## Tag
 
-Tag the one bead that names the lane's job:
+Tag the one bead that names the lane's job. This is the parked state: a lane
+can sit tagged — no worktree, no session — for as long as priority or
+dependencies hold it back.
+
+A parked lane is invisible to the dashboard: `internal/yard/lane.go` only
+builds a lane from a live worktree, so a bead tagged with no worktree surfaces
+as an untagged bead, not as a lane. The orchestrator currently reads that
+signal as a lane that was merged and cleaned up while its bead stayed open —
+worth raising with the user — so expect a parked lane to be raised as an
+anomaly until the dashboard learns to represent this state.
 
 ```bash
 bd update <bead-id> --set-metadata branch=feat/<slug>
@@ -62,6 +56,29 @@ bd update <bead-id> --status=open --assignee="" --unset-metadata branch
 `started_at` survives this and `bd show` keeps rendering a `Started:` line on
 an open bead. That is cosmetic; there is no flag to reset it, so do not
 pretend otherwise.
+
+Nothing below this line happens until departure — a leaseholder's radio call,
+or whatever else signals the crew is about to start work.
+
+## Open
+
+Open and Crew happen together, at departure — not when the bead is tagged.
+Cutting a worktree takes seconds; there is nothing to save by doing it early,
+and a worktree sitting uncrewed reads as a parked train and pollutes the
+lease/territory picture triage computes from worktree state.
+
+```bash
+wt switch --create feat/<slug> --yes
+```
+
+`--yes` is not optional from an agent. The project's pre-start hooks shell out
+(`go mod download`, and the `.envrc` that points `BEADS_DIR` at the main
+worktree's database) and wt wants approval for both. Without the flag it fails
+with `Cannot prompt for approval in non-interactive environment`.
+
+Name the branch after the work, not the bead: `feat/tui-cockpit`, not
+`feat/yard-gcm`. The bead id lives in the tag, and bead ids do not belong in
+branch-adjacent prose that ends up in commits or PRs.
 
 ## Crew
 
@@ -129,25 +146,62 @@ crewed.
 
 ## Retire
 
+**A worktree should not persist unattended.** One exists only as a lane about
+to be crewed or currently crewed, or one mid-teardown after its work landed.
+Test disposability by the working tree, not the commit graph: a worktree with
+no live session, no in-flight bead, and no content of its own — whether
+because it never got commits ahead of main or because the commits it has
+already landed — should not exist.
+
 **Check content, not commit counts.** A squash-merged branch reads as ahead of
-main by every commit it ever had, while containing nothing new:
+main by every commit it ever had, while containing nothing new — and a plain
+`git diff` against main is only reliable when the branch is not behind main.
+On a branch that is behind, main's own later changes render as reversals in
+that diff: the same sweep found three strays tens of commits behind their
+base, where a single-commit branch's diff against base showed "60 files, 1357
+insertions, 2978 deletions." `git cherry` looks like the fix — it compares
+commits by patch id, so it claims to hold up regardless of how far behind the
+branch is — but a squash merge collapses every commit of a branch into one
+commit whose patch id matches none of the originals. On a multi-commit branch
+that was squash-merged, `git cherry` marks every commit `+` (not upstream) and
+reports work that landed as if it never did. Compare trees instead — it does
+not care how the merge happened:
 
 ```bash
 git -C <worktree> rev-list --left-right --count main...HEAD   # says 1  5
-git -C <worktree> diff main HEAD --name-only                  # says nothing
+git -C <worktree> merge-tree --write-tree main HEAD           # says 4a1b2c3...
+git -C <worktree> rev-parse main^{tree}                       # says 4a1b2c3..., same oid
 ```
 
-An empty diff means it landed. A non-empty diff means it did not — stop and
-ask.
+Requires git 2.38+ for `merge-tree --write-tree` (this project runs 2.54).
+Identical tree oids mean merging the branch into main would change nothing —
+the content already landed, squash-merged or not. Different oids mean it did
+not land — stop and ask.
+
+**Check the tree is clean before removing anything, on either path above** —
+zero commits ahead or content confirmed landed:
+
+```bash
+git -C <worktree> status --porcelain
+```
+
+Zero commits ahead is not enough on its own, and neither is a confirmed
+landing: a live sweep found a real worktree with nothing ahead of main still
+holding uncommitted work (a modified file and an untracked probe), and `-f`
+below exists precisely to force past that kind of guard. Anything holding
+uncommitted content, tracked or not, is a stop-and-ask, not a sweep target —
+check this immediately before every removal, not only when nothing is ahead
+of main.
 
 ```bash
 wt remove -y --foreground -f <branch>
 ```
 
 `-f` is needed because the generated `.envrc` is untracked and wt refuses to
-remove a worktree with untracked files. Add `-D` only for a squash-merged
-branch, whose commits are not ancestors of main and which plain `-d` will
-refuse. A lane that never committed needs neither.
+remove a worktree with untracked files — that is what makes the clean-tree
+check above load-bearing rather than optional. Add `-D` only for a
+squash-merged branch, whose commits are not ancestors of main and which plain
+`-d` will refuse. A lane that never committed needs neither.
 
 `wt` removes the directory but its branch delete fails —
 `cannot delete branch ... used by worktree at ...` — because the stale
