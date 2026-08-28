@@ -3,12 +3,14 @@
 // string the TUI can draw.
 //
 // This is the one place yard hosts something that writes. yard's own code
-// still mutates nothing — the terminal is a container for a child process,
-// and hosting one is not itself a write. That holds whether the child is one
-// the user configured or one the dashboard picked on its own, such as a
-// train's Claude session opened from its row: no tagging, no dispatch, no
-// git, either way. What would breach the invariant is yard growing a write
-// path of its own, not yard choosing which child to host.
+// still mutates nothing — a Terminal is a container for a child process, and
+// the dashboard hosts as many of them as it chooses: the configured
+// orchestrator, plus a viewer for every train the Conductor's rail has been
+// pointed at. Hosting one is not itself a write, whether the child is one the
+// user configured or one the dashboard picked on its own, such as a train's
+// Claude session opened from the rail or from its row: no tagging, no
+// dispatch, no git, either way. What would breach the invariant is yard
+// growing a write path of its own, not yard choosing which children to host.
 package term
 
 import (

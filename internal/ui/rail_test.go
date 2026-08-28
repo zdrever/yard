@@ -1,0 +1,347 @@
+package ui
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/zachdrever/yard/internal/yard"
+)
+
+// fakeClaude puts a stand-in for claude first on PATH for the rest of the
+// test, so a rail spawn can run all the way through exec without opening a
+// real session. It reads stdin like cat, so the child stays alive until its
+// pane is closed.
+func fakeClaude(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\nexec cat\n"), 0o755); err != nil {
+		t.Fatalf("writing the stand-in claude: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// lanesFixture is a yard of session-less trains — enough for the cursor and
+// reaping tests, which care about which lanes exist and in what order rather
+// than about what any of them would open.
+func lanesFixture(wt string, branches ...string) *yard.Yard {
+	y := &yard.Yard{Root: "/repo"}
+	for _, b := range branches {
+		y.Lanes = append(y.Lanes, yard.Lane{Branch: b, Worktree: yard.Worktree{Path: wt}})
+	}
+	return y
+}
+
+// Moving the rail selection must switch the main pane to the newly selected
+// entry, lazily attempting to spawn a train's viewer, while leaving the
+// orchestrator's own child running underneath. The worktree is missing so the
+// spawn attempt fails before exec'ing a real claude — see hostPane's comment
+// on why no test may spawn one for real.
+func TestRailSelectionSwitchesMainPane(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "gone")
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(sessionFixture(missing, missing))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	orch := childOf(m, orchestratorPane)
+	if orch == nil {
+		t.Fatal("the Conductor tab should have started the orchestrator")
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX}) // release focus so j/k drive the rail
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+
+	mm := m.(Model)
+	if mm.paneCur != "feat/alpha" {
+		t.Errorf("paneCur = %q, want the first train's branch", mm.paneCur)
+	}
+	if mm.railCur != 1 {
+		t.Errorf("railCur = %d, want 1", mm.railCur)
+	}
+	if mm.paneFor("feat/alpha") == nil {
+		t.Fatal("moving onto a train with a live session should attempt to spawn its pane")
+	}
+
+	if childOf(m, orchestratorPane) != orch {
+		t.Error("moving the rail selection killed the orchestrator's pane")
+	}
+	if exited, _ := orch.Exited(); exited {
+		t.Error("the orchestrator's child should still be running")
+	}
+
+	// Moving back up reselects the orchestrator without touching anything.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
+	if mm := m.(Model); mm.paneCur != orchestratorPane || mm.railCur != 0 {
+		t.Errorf("moving back up should reselect the orchestrator, got paneCur %q railCur %d",
+			mm.paneCur, mm.railCur)
+	}
+	if childOf(m, orchestratorPane) != orch {
+		t.Error("moving back to the orchestrator should not have restarted it")
+	}
+}
+
+// Selecting a train with nothing to view must not spawn anything, and the
+// reason must render where the terminal frame would be. Re-selecting it later
+// must retry cleanly rather than remembering the old failure, since nothing
+// about the degraded state is cached.
+func TestRailSelectionOnDegradedTrainShowsReasonWithoutSpawning(t *testing.T) {
+	y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+		{Branch: "feat/x", Worktree: yard.Worktree{Path: t.TempDir()}},
+	}}
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+
+	mm := m.(Model)
+	if mm.paneCur != "feat/x" {
+		t.Fatalf("paneCur = %q, want feat/x", mm.paneCur)
+	}
+	if mm.paneFor("feat/x") != nil {
+		t.Error("a degraded train must not spawn a pane")
+	}
+	if !strings.Contains(m.View(), "no session on feat/x") {
+		t.Errorf("the degraded reason should render in place of the terminal frame, got:\n%s", m.View())
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	if !strings.Contains(m.View(), "no session on feat/x") {
+		t.Errorf("re-selecting the degraded train should retry cleanly, got:\n%s", m.View())
+	}
+}
+
+// A lazy spawn from the rail must not take the keyboard: j and k are yard's
+// own gesture whenever the child does not have focus, and a spawn that focused
+// would send the very next one into the freshly started viewer instead of
+// moving the selection on.
+func TestRailSpawnDoesNotTakeFocus(t *testing.T) {
+	fakeClaude(t)
+	wt := t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(sessionFixture(wt, wt))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX}) // release focus so j/k drive the rail
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+
+	if childOf(m, "feat/alpha") == nil {
+		t.Fatal("moving onto a train with a live session should have spawned its viewer")
+	}
+	if m.(Model).termFocus {
+		t.Fatal("a lazy rail spawn must leave focus with yard")
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	if mm := m.(Model); mm.railCur != 2 || mm.paneCur != "feat/beta" {
+		t.Errorf("j after a lazy spawn should still move the rail, got railCur %d paneCur %q",
+			mm.railCur, mm.paneCur)
+	}
+}
+
+// Selection identity is the pane's key, not its index: a refresh that reorders
+// the lanes must carry the rail's highlight along with the pane it is showing,
+// or the row highlighted and the pane enter, r and R act on drift apart.
+func TestRailSelectionFollowsItsKeyAcrossRefresh(t *testing.T) {
+	wt := t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(wt, "feat/a", "feat/b", "feat/c"))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	if mm := m.(Model); mm.railCur != 2 || mm.paneCur != "feat/b" {
+		t.Fatalf("expected the rail on feat/b, got railCur %d paneCur %q", mm.railCur, mm.paneCur)
+	}
+
+	// feat/b is now last, so the index that used to select it selects feat/a.
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(wt, "feat/c", "feat/a", "feat/b"))})
+	mm := m.(Model)
+	if mm.paneCur != "feat/b" {
+		t.Errorf("paneCur = %q, want feat/b — a reorder must not change what is shown", mm.paneCur)
+	}
+	if mm.railCur != 3 {
+		t.Errorf("railCur = %d, want 3 — the highlight must follow feat/b's new position", mm.railCur)
+	}
+
+	// With feat/b gone there is no identity left to follow, so the clamped
+	// cursor wins and the pane follows it rather than the other way round.
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(wt, "feat/c", "feat/a"))})
+	mm = m.(Model)
+	if mm.paneCur != mm.railKeyAt(mm.railCur) {
+		t.Errorf("paneCur %q and railCur %d (%q) disagree after the selected lane vanished",
+			mm.paneCur, mm.railCur, mm.railKeyAt(mm.railCur))
+	}
+	if mm.paneCur != "feat/a" {
+		t.Errorf("paneCur = %q, want feat/a — the clamped cursor's own entry", mm.paneCur)
+	}
+}
+
+// Re-selecting a train has to show why it is degraded now, not the failure of
+// a spawn that was attempted against an older state of the world.
+func TestReselectingADegradedTrainDropsTheOldFailure(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "gone")
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(sessionFixture(missing, missing))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")}) // spawn fails: the worktree is gone
+	if !strings.Contains(m.View(), "could not start") {
+		t.Fatalf("the missing worktree should have failed the spawn, got:\n%s", m.View())
+	}
+
+	// The session goes away too, so the train is now degraded for a different
+	// reason than the one the pane remembers.
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(missing, "feat/alpha", "feat/beta"))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+
+	view := m.View()
+	if !strings.Contains(view, "no session on feat/alpha") {
+		t.Errorf("re-selecting should show the current reason, got:\n%s", view)
+	}
+	if strings.Contains(view, "could not start") {
+		t.Errorf("the stale spawn failure outlived the state it described, got:\n%s", view)
+	}
+}
+
+// A failed start renders four lines, one of which says how to recover. The
+// Conductor's row budget is sized from the pty, so a short window would clip
+// exactly that line unless the budget accounts for what is really rendered.
+func TestFailedStartKeepsItsRetryHintAtMinimalHeight(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"definitely-not-a-real-binary-xyz"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 5})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	view := m.View()
+	if !strings.Contains(view, "could not start") {
+		t.Fatalf("a bad command should report an error, got:\n%s", view)
+	}
+	if !strings.Contains(view, "press r to retry") {
+		t.Errorf("the retry hint is clipped at height 5, got:\n%s", view)
+	}
+}
+
+// The rail's cursor must clamp on a refresh that reorders or shrinks the lane
+// slice, the same way laneCur already does, rather than pointing past the end
+// or panicking on the next render.
+func TestRailCursorClampsAcrossRefresh(t *testing.T) {
+	wt := t.TempDir()
+	y3 := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+		{Branch: "feat/a", Worktree: yard.Worktree{Path: wt}},
+		{Branch: "feat/b", Worktree: yard.Worktree{Path: wt}},
+		{Branch: "feat/c", Worktree: yard.Worktree{Path: wt}},
+	}}
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y3)})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	for range 3 {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	}
+	if mm := m.(Model); mm.railCur != 3 {
+		t.Fatalf("railCur = %d, want 3 (feat/c)", mm.railCur)
+	}
+
+	y1 := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+		{Branch: "feat/a", Worktree: yard.Worktree{Path: wt}},
+	}}
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y1)})
+
+	mm := m.(Model)
+	if mm.railCur < 0 || mm.railCur > 1 {
+		t.Fatalf("railCur = %d, want clamped into [0,1]", mm.railCur)
+	}
+	_ = m.View() // must not panic on the now-shorter lane slice
+}
+
+// s must bring the rail's own cursor in step with the train it just opened,
+// not just paneCur — the rail highlight and the shown pane must agree.
+func TestSKeySelectsTheRailEntry(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "gone")
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(sessionFixture(missing, missing))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")}) // laneCur -> feat/beta
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	if mm.railCur != 2 {
+		t.Errorf("railCur = %d, want 2 (feat/beta, laneCur+1)", mm.railCur)
+	}
+	if mm.paneCur != "feat/beta" {
+		t.Errorf("paneCur = %q, want feat/beta", mm.paneCur)
+	}
+}
+
+// Attention must win over every other glyph, since it means a human is
+// blocked on that train specifically.
+func TestRailGlyphAttentionWinsOverEverythingElse(t *testing.T) {
+	l := yard.Lane{
+		Branch:   "feat/x",
+		Sessions: []yard.Session{{SessionID: "s", Attention: &yard.Attention{Message: "needs a human"}}},
+	}
+	var m Model
+	glyph, style := m.railGlyph(&l, "feat/x")
+	if glyph != "●" {
+		t.Errorf("glyph = %q, want the attention dot", glyph)
+	}
+	if style.GetForeground() != statusStyle("attention").GetForeground() {
+		t.Error("an attention glyph should be styled like the Trains tab's attention status")
+	}
+}
+
+// A live train's glyph must come from the state resolved at refresh time. The
+// alternative — resolving a session per lane per draw — costs a liveness
+// syscall per lane on every frame, and a frame is drawn for every byte a
+// hosted child emits. A model that never refreshed has nothing to read, which
+// is what makes that dependency visible here.
+func TestRailGlyphReadsTheRefreshedState(t *testing.T) {
+	wt := t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(sessionFixture(wt, wt))})
+
+	mm := m.(Model)
+	l := &mm.repos[0].Lanes[0]
+	if glyph, _ := mm.railGlyph(l, "feat/alpha"); glyph != "●" {
+		t.Errorf("glyph = %q, want the live-session dot from the refreshed state", glyph)
+	}
+
+	var unrefreshed Model
+	if glyph, _ := unrefreshed.railGlyph(l, "feat/alpha"); glyph == "●" {
+		t.Error("a glyph must not claim a live session no refresh ever resolved")
+	}
+}
+
+// A train with no session at all gets the "nothing to view" glyph, distinct
+// from a live one.
+func TestRailGlyphNoSession(t *testing.T) {
+	l := yard.Lane{Branch: "feat/x"}
+	var m Model
+	glyph, _ := m.railGlyph(&l, "feat/x")
+	if glyph == "●" {
+		t.Errorf("glyph = %q, a train with no session should not show the live dot", glyph)
+	}
+}

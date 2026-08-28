@@ -57,11 +57,11 @@ The Conductor tab is where that conversation happens — it hosts the agent
 rather than reimplementing it, so the invariant holds: the dashboard still
 writes nothing of its own.
 
-Pressing `s` on a train's row opens that train's own Claude session in the
-Conductor pane the same way: it hosts `claude --resume <sessionId>` in the
-train's worktree, a second client on that session's transcript rather than
-the process itself. yard is choosing which child to host, not writing
-anything — no tagging, no dispatch, no git.
+Pressing `s` on a train's row selects that train on the Conductor's rail and
+opens its own Claude session there the same way: it hosts `claude --resume
+<sessionId>` in the train's worktree, a second client on that session's
+transcript rather than the process itself. yard is choosing which child to
+host, not writing anything — no tagging, no dispatch, no git.
 
 ## The Conductor tab
 
@@ -80,6 +80,29 @@ zsh treats it as an emacs prefix, so a shell in the pane loses chords like
 ```bash
 yard --release-key "ctrl+f"
 ```
+
+### The rail
+
+A narrow column down the left of the Conductor lists the orchestrator first,
+then every train, in the same order as the Trains tab, each with a status
+glyph: a dot for a live session, a hollow dot for a viewer that has exited, a
+red dot for one waiting on you, and nothing for a train with no session at
+all.
+
+`j` `k` `↑` `↓` move the rail's own cursor whenever the pane does not have
+focus. Moving onto a train with a live session lazily spawns a viewer for
+it — the same `claude --resume <sessionId>` that `s` opens from the Trains
+tab — in that train's worktree; moving onto one with nothing to view just
+shows the reason where the terminal frame would be, and moving back onto it
+later retries cleanly rather than remembering the old failure. A viewer stays
+resident once spawned: looking away never stops it, so switching between
+trains is instant on the way back. yard still never spawns a session for a
+train that does not have one — the rail only ever opens a second client onto
+a session that is already running.
+
+`enter` gives the selected pane focus, same as before; the release chord gives
+it back. `r` and `R` now act on whichever pane the rail has selected, not
+always the orchestrator.
 
 ### Restarting the orchestrator
 
@@ -196,16 +219,16 @@ repo.
 | key | |
 |---|---|
 | `1` `2` `3` `tab` | switch between Trains, Cars and Conductor |
-| `j` `k` `↑` `↓` | move |
+| `j` `k` `↑` `↓` | move; on the Conductor, moves the rail selection |
 | `g` `G` | top / bottom |
-| `enter` | detail for the selected row |
+| `enter` | detail for the selected row; on the Conductor, focus the selected pane |
 | `s` | open the selected train's Claude session in the Conductor |
 | `/` | filter cars (`esc` clears) |
-| `r` | refresh now |
+| `r` | refresh now; on the Conductor, restart the selected pane |
 | `?` | help |
 | `q` | quit |
-| `ctrl+x` | take focus back from the conductor (`--release-key`) |
-| `r` / `R` | restart the conductor, resuming / fresh |
+| `ctrl+x` | take focus back from the selected pane (`--release-key`) |
+| `r` / `R` | restart the selected pane, resuming / fresh |
 
 ## Tagging beads onto lanes
 

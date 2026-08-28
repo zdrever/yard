@@ -97,15 +97,34 @@ type Model struct {
 	filtering bool
 	order     sortOrder
 
-	// The embedded terminal is created lazily on first entry to its tab.
-	// termFocus decides whether keys go to the child or to yard. termCur
-	// records what it is currently hosting — see termSpec and currentSpec.
-	term       *term.Terminal
+	// panes are the children the Conductor hosts, each created lazily on first
+	// entry: the orchestrator under orchestratorPane, a train's session under
+	// its Lane.Branch. paneCur selects which one the tab shows and which one
+	// r, R and focus act on; termFocus decides whether keys go to that child
+	// or to yard. Panes are keyed rather than singular so opening a train's
+	// session does not evict the orchestrator's own child, and are kept alive
+	// while the user looks at another one.
+	panes      map[string]*pane
+	paneCur    string
 	termCmd    []string
 	termFocus  bool
-	termErr    error
-	termCur    termSpec
 	releaseKey string
+
+	// railCur is the cursor over the Conductor's rail: 0 is the orchestrator,
+	// then every train across every railyard, in the Trains tab's own row
+	// order. It is a separate cursor from laneCur — laneCur's index space
+	// also carries group headers and orphan rows, which the rail has no
+	// entry for — and is resolved against the lanes fresh on every read,
+	// never against rendered rows.
+	railCur int
+
+	// railWhy is each train's degraded reason — empty for a train with a
+	// session to view — keyed by branch and recomputed once per refresh.
+	// Resolving it ends in a liveness syscall per lane, and View() runs again
+	// on every byte a hosted child emits, so the render path reads this map
+	// instead of resolving anything. A key absent from the map is a branch the
+	// rail does not hold, which is not the same as a train with no reason.
+	railWhy map[string]string
 
 	width, height int
 	lastRefresh   time.Time
@@ -158,6 +177,8 @@ func New(cfg Config) Model {
 		closed:       cfg.IncludeClosed,
 		allRepos:     cfg.AllRepos,
 		filter:       ti,
+		panes:        make(map[string]*pane),
+		paneCur:      orchestratorPane,
 		termCmd:      cfg.TermCommand,
 		releaseKey:   releaseKey,
 	}
@@ -224,9 +245,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.splitPanes() {
 			m.detail = false
 		}
-		if m.term != nil {
-			w, h := m.termSize()
-			m.term.Resize(w, h)
+		// Every live pane, not just the visible one: a pane the user is not
+		// looking at keeps running, and would otherwise come back reflowed to
+		// a window size that no longer exists.
+		w, h := m.termSize()
+		for _, p := range m.panes {
+			if p.term != nil {
+				p.term.Resize(w, h)
+			}
 		}
 		return m, nil
 
@@ -286,28 +312,35 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.repos = msg.multi.Repos
 		m.lastRefresh = time.Now()
 		m.clampCursors()
+		// Order matters: the selection follows its key onto the new lane
+		// order first, so that reaping a vanished lane's pane cannot reap the
+		// one the rail has just settled on.
+		m.syncRailSelection()
+		m.reapPanes()
+		m.refreshRailState()
 		return m, nil
 
 	case termOutputMsg:
-		// A retired terminal's waiter delivering its last output must not
-		// re-arm — that is how duplicate waiters accumulate across restarts.
-		// msg.t is never nil (waitForTerm never builds one that way), so once
-		// it matches m.term, m.term is provably non-nil too.
-		if msg.t != m.term {
-			return m, nil
+		// Re-arm so the pane keeps following the child — but only while the
+		// pane still holds that child. A retired terminal's waiter delivering
+		// its last output must not re-arm: that is how duplicate watchers
+		// accumulate across restarts.
+		if p := m.paneFor(msg.key); p != nil && p.term == msg.t {
+			return m, waitForTerm(msg.key, p.term)
 		}
-		// Re-arm so the pane keeps following the child.
-		return m, waitForTerm(m.term)
+		return m, nil
 
 	case termExitedMsg:
 		// A retired terminal's own exit must not land on whatever replaced
-		// it. msg.t is never nil here, so this also correctly rejects a
-		// stale message once m.term has been cleared to nil.
-		if msg.t != m.term {
-			return m, nil
+		// it, so the child is identified as well as the pane.
+		p := m.paneFor(msg.key)
+		if p == nil || p.term != msg.t {
+			return m, nil // a child this pane has already let go of
 		}
-		m.termErr = msg.err
-		m.termFocus = false
+		p.err = msg.err
+		if msg.key == m.paneCur {
+			m.termFocus = false
+		}
 		return m, nil
 
 	case tea.KeyMsg:
@@ -319,13 +352,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// A focused terminal takes every key except the release chord, otherwise
 	// the child could never receive q, tab, or a digit.
-	if m.tab == tabTerm && m.termFocus && m.term != nil {
+	if p := m.curPane(); m.tab == tabTerm && m.termFocus && p != nil && p.term != nil {
 		if msg.String() == m.releaseKey {
 			m.termFocus = false
 			return m, nil
 		}
 		if b := term.Encode(msg); b != nil {
-			_ = m.term.Send(b)
+			_ = p.term.Send(b)
 		}
 		return m, nil
 	}
@@ -354,6 +387,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch msg.String() {
 	case "q", "ctrl+c":
+		m.stopPanes()
 		return m, tea.Quit
 
 	case "s":
@@ -391,11 +425,11 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "r":
-		// On the Terminal tab r restarts the child, resuming whatever the
-		// configured command resumes; elsewhere it refreshes the dashboard.
+		// On the Terminal tab r restarts the selected pane's child, resuming
+		// whatever its own command resumes; elsewhere it refreshes the
+		// dashboard.
 		if m.tab == tabTerm {
-			m.stopTerm()
-			m.termErr = nil
+			m.stopPane(m.paneCur)
 			return m, m.startTerm(false)
 		}
 		return m, tea.Batch(m.refresh(), m.reload())
@@ -405,14 +439,13 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// previous conversation is not destroyed, only left behind — it is
 		// still reachable with claude --resume.
 		if m.tab == tabTerm {
-			m.stopTerm()
-			m.termErr = nil
+			m.stopPane(m.paneCur)
 			return m, m.startTerm(true)
 		}
 
 	case "enter":
 		if m.tab == tabTerm {
-			if m.term != nil {
+			if p := m.curPane(); p != nil && p.term != nil {
 				m.termFocus = true
 			}
 			return m, nil
@@ -434,8 +467,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.detail = false
 
 	case "up", "k":
+		if m.tab == tabTerm && !m.termFocus {
+			return m.moveRail(-1)
+		}
 		m.move(-1)
 	case "down", "j":
+		if m.tab == tabTerm && !m.termFocus {
+			return m.moveRail(1)
+		}
 		m.move(1)
 	case "pgup":
 		m.move(-10)
@@ -542,27 +581,34 @@ func nextSelectableLane(rows []laneRow, i, dir int) int {
 	return -1
 }
 
-func (m *Model) clampCursors() {
-	clamp := func(v, n int) int {
-		if n <= 0 {
-			return 0
-		}
-		if v < 0 {
-			return 0
-		}
-		if v >= n {
-			return n - 1
-		}
-		return v
+// clampIndex keeps v a valid index into a list of n items — 0 if the list is
+// empty, otherwise clamped into [0, n). Shared by every cursor in the model
+// (beadCur, railCur) so a reorder or a shrinking list never leaves one
+// pointing past the end. laneCur has its own clamp, in selectLane, because
+// its index space carries unselectable header rows.
+func clampIndex(v, n int) int {
+	if n <= 0 {
+		return 0
 	}
+	if v < 0 {
+		return 0
+	}
+	if v >= n {
+		return n - 1
+	}
+	return v
+}
+
+func (m *Model) clampCursors() {
 	if len(m.repos) == 0 {
-		m.laneCur, m.beadCur = 0, 0
+		m.laneCur, m.beadCur, m.railCur = 0, 0, 0
 		return
 	}
 	// A refresh can shrink the table under the cursor, or slide a header row
 	// beneath it, so clamping has to go through the same skip logic as a key.
 	m.selectLane(m.laneCur, 1)
-	m.beadCur = clamp(m.beadCur, len(m.visibleBeads()))
+	m.beadCur = clampIndex(m.beadCur, len(m.visibleBeads()))
+	m.railCur = clampIndex(m.railCur, m.railCount())
 }
 
 // laneRow is one row of the Lanes table. Three kinds share one cursor index
@@ -775,7 +821,7 @@ func (m Model) View() string {
 
 	switch {
 	case m.tab == tabTerm:
-		b.WriteString(m.termView())
+		b.WriteString(m.conductorView())
 		b.WriteString(m.termFooter())
 		return b.String()
 	case m.showFullDetail():
@@ -1012,11 +1058,12 @@ func (m Model) helpView() string {
 		{"?", "toggle this help"},
 		{"q", "quit"},
 		{"", ""},
-		{"3", "open the Conductor tab (runs the orchestrator)"},
-		{"enter", "give the conductor focus"},
-		{m.releaseKey, "take focus back from the conductor"},
-		{"r", "restart the conductor, resuming its session"},
-		{"R", "restart the conductor with a fresh session"},
+		{"3", "open the Conductor tab (orchestrator, then every train, down the rail)"},
+		{"j k ↑ ↓", "move the rail selection when the pane is not focused"},
+		{"enter", "give the selected pane focus"},
+		{m.releaseKey, "take focus back from the selected pane"},
+		{"r", "restart the selected pane, resuming its session"},
+		{"R", "restart the selected pane with a fresh session"},
 	}
 	var b strings.Builder
 	b.WriteString(styTitle.Render("  keys") + "\n\n")

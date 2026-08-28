@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/zachdrever/yard/internal/term"
 	"github.com/zachdrever/yard/internal/yard"
 )
 
@@ -24,21 +27,60 @@ func termModel(t *testing.T, cmd ...string) tea.Model {
 	return m
 }
 
-// cleanup kills any child the model started. Model is a value type, so the
+// cleanup kills every child the model started. Model is a value type, so the
 // assertion result has to be bound to a variable before a pointer method can
 // be called on it.
 func cleanup(m tea.Model) {
 	mm, ok := m.(Model)
 	if ok {
-		mm.stopTerm()
+		mm.stopPanes()
 	}
+}
+
+// childOf is the live child hosted in pane key, or nil if that pane holds
+// none — including when the pane has never been opened at all.
+func childOf(m tea.Model, key string) *term.Terminal {
+	p := m.(Model).paneFor(key)
+	if p == nil {
+		return nil
+	}
+	return p.term
+}
+
+// specOf is the spec pane key was last started from, in its resumable form.
+func specOf(m tea.Model, key string) termSpec {
+	p := m.(Model).paneFor(key)
+	if p == nil {
+		return termSpec{}
+	}
+	return p.cur
+}
+
+// errOf is whatever went wrong starting pane key's child, the per-pane
+// replacement for the single termErr field.
+func errOf(m tea.Model, key string) error {
+	p := m.(Model).paneFor(key)
+	if p == nil {
+		return nil
+	}
+	return p.err
 }
 
 func waitForView(t *testing.T, m tea.Model, want string) bool {
 	t.Helper()
+	return waitFor(func() bool { return strings.Contains(m.View(), want) })
+}
+
+// waitForScreen watches one pane's child directly, rather than the rendered
+// view, which only ever shows the selected pane.
+func waitForScreen(child *term.Terminal, want string) bool {
+	return waitFor(func() bool { return strings.Contains(child.Render(), want) })
+}
+
+func waitFor(cond func() bool) bool {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if strings.Contains(m.View(), want) {
+		if cond() {
 			return true
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -134,7 +176,7 @@ func TestNoTerminalCommandIsInert(t *testing.T) {
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m, _ = m.Update(refreshedMsg{multi: multiOf(&yard.Yard{Root: "/repo"})})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
-	if m.(Model).term != nil {
+	if childOf(m, orchestratorPane) != nil {
 		t.Error("no command configured should mean no child process")
 	}
 	_ = m.View()
@@ -229,12 +271,12 @@ func TestFreshCommandStripsResumeFlags(t *testing.T) {
 
 // R must start the child without the resume flags; r must keep them.
 //
-// termCur always keeps the resumable form — only startedCommand()'s report of
-// what actually ran (and the exec'd argv itself) get freshCommand applied.
-// That is what lets r put the resume flags back after an R; a version that
-// stored the stripped argv into termCur would make every later r replay the
-// already-stripped command, which is the regression the termCur.argv
-// assertion after R below is here to catch.
+// A pane's cur always keeps the resumable form — only startedCommand()'s
+// report of what actually ran (and the exec'd argv itself) get freshCommand
+// applied. That is what lets r put the resume flags back after an R; a version
+// that stored the stripped argv into the pane would make every later r replay
+// the already-stripped command, which is the regression the cur.argv assertion
+// after R below is here to catch.
 func TestFreshRestartDropsResumeFlags(t *testing.T) {
 	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour,
 		TermCommand: []string{"sh", "-c", "sleep 5"}})
@@ -243,7 +285,7 @@ func TestFreshRestartDropsResumeFlags(t *testing.T) {
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
 	defer func() { cleanup(m) }()
 
-	if m.(Model).termCur.fresh {
+	if specOf(m, orchestratorPane).fresh {
 		t.Error("opening the tab should resume, not start fresh")
 	}
 	if got, want := strings.Join(m.(Model).startedCommand(), " "), "sh -c sleep 5"; got != want {
@@ -252,22 +294,22 @@ func TestFreshRestartDropsResumeFlags(t *testing.T) {
 
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX}) // release focus
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("R")})
-	if !m.(Model).termCur.fresh {
+	if !specOf(m, orchestratorPane).fresh {
 		t.Error("R should have started a fresh session")
 	}
 	if got, want := strings.Join(m.(Model).startedCommand(), " "), "sh sleep 5"; got != want {
 		t.Errorf("startedCommand() after R = %q, want %q", got, want)
 	}
-	// termCur.argv itself must stay the unstripped, resumable form — this is
-	// the assertion that would have caught the regression where R's stripped
-	// argv got written into termCur and stuck there for every later r.
-	if got, want := strings.Join(m.(Model).termCur.argv, " "), "sh -c sleep 5"; got != want {
-		t.Errorf("termCur.argv after R = %q, want %q (must stay resumable so r can restore it)", got, want)
+	// cur.argv itself must stay the unstripped, resumable form — this is the
+	// assertion that would have caught the regression where R's stripped argv
+	// got written into the pane and stuck there for every later r.
+	if got, want := strings.Join(specOf(m, orchestratorPane).argv, " "), "sh -c sleep 5"; got != want {
+		t.Errorf("pane argv after R = %q, want %q (must stay resumable so r can restore it)", got, want)
 	}
 
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
-	if m.(Model).termCur.fresh {
+	if specOf(m, orchestratorPane).fresh {
 		t.Error("r should go back to resuming")
 	}
 	if got, want := strings.Join(m.(Model).startedCommand(), " "), "sh -c sleep 5"; got != want {
@@ -283,7 +325,7 @@ func TestFreshRestartOnlyAppliesToTerminalTab(t *testing.T) {
 	defer func() { cleanup(m) }()
 
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("R")})
-	if m.(Model).term != nil {
+	if childOf(m, orchestratorPane) != nil {
 		t.Error("R on the Lanes tab should not spawn a terminal")
 	}
 }
@@ -410,8 +452,8 @@ func TestSKeyWithNoSessionShowsTheReason(t *testing.T) {
 	defer func() { cleanup(m) }()
 
 	mm := m.(Model)
-	if mm.term != nil {
-		t.Error("no session on the train should mean no spawn")
+	if len(mm.panes) != 0 {
+		t.Error("no session on the train should mean no pane and no spawn")
 	}
 	if mm.tab != tabLanes {
 		t.Errorf("tab should stay on Trains, got %v", mm.tab)
@@ -434,17 +476,21 @@ func TestSKeyMissingWorktreeFailsBeforeSpawning(t *testing.T) {
 	defer func() { cleanup(m) }()
 
 	mm := m.(Model)
-	if mm.term != nil {
+	if childOf(m, "feat/alpha") != nil {
 		t.Fatal("a missing worktree must not spawn a real claude process")
 	}
-	if mm.termErr == nil {
-		t.Fatal("a missing worktree should set termErr")
+	p := mm.paneFor("feat/alpha")
+	if p == nil {
+		t.Fatal("the failed train should still have a pane, so the reason has somewhere to live")
 	}
-	if got, want := strings.Join(mm.termCur.argv, " "), "claude --resume sess-alpha"; got != want {
-		t.Errorf("termCur.argv = %q, want %q", got, want)
+	if p.err == nil {
+		t.Fatal("a missing worktree should set the pane's error")
 	}
-	if mm.termCur.dir != missing {
-		t.Errorf("termCur.dir = %q, want %q", mm.termCur.dir, missing)
+	if got, want := strings.Join(p.cur.argv, " "), "claude --resume sess-alpha"; got != want {
+		t.Errorf("pane argv = %q, want %q", got, want)
+	}
+	if p.cur.dir != missing {
+		t.Errorf("pane dir = %q, want %q", p.cur.dir, missing)
 	}
 	if !strings.Contains(m.View(), "could not start") {
 		t.Errorf("the failure should show up in the view, got:\n%s", m.View())
@@ -462,7 +508,7 @@ func TestSKeyOnCarsTabDoesNothing(t *testing.T) {
 	defer func() { cleanup(m) }()
 
 	mm := m.(Model)
-	if mm.term != nil {
+	if len(mm.panes) != 0 {
 		t.Error("s on the Cars tab should not spawn anything")
 	}
 	if mm.tab != tabBeads {
@@ -473,14 +519,319 @@ func TestSKeyOnCarsTabDoesNothing(t *testing.T) {
 	}
 }
 
-// A regression check on the refactor itself: the Conductor tab must still
-// host the configured command, now via termCur rather than a bespoke field.
+// A pane is a pty sized from the window, so a spawn before yard has been told
+// the window size has no size to use. termSize()'s floors turn that into a
+// 1x1 pane rather than an impossible one, which is why the deferral has to
+// check the window itself.
+func TestSpawnWaitsForTheWindowSize(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	if childOf(m, orchestratorPane) != nil {
+		t.Fatal("a child must not be spawned into a pty sized from a window yard does not know")
+	}
+
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	if childOf(m, orchestratorPane) == nil {
+		t.Fatal("the deferred spawn should happen once the size is known")
+	}
+}
+
+// r and R re-resolve a train's own session. The configured orchestrator
+// command is the orchestrator pane's fallback and nobody else's — launching it
+// under a train's branch would host something that has nothing to do with that
+// train, keyed as though it did.
+func TestRestartOnADegradedTrainDoesNotLaunchTheOrchestrator(t *testing.T) {
+	y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+		{Branch: "feat/x", Worktree: yard.Worktree{Path: t.TempDir()}},
+	}}
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	orch := childOf(m, orchestratorPane)
+	if orch == nil {
+		t.Fatal("the Conductor tab should have started the orchestrator")
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")}) // onto feat/x: degraded, nothing spawned
+
+	for _, key := range []string{"r", "R"} {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+		if p := m.(Model).paneFor("feat/x"); p != nil {
+			t.Fatalf("%s on a train with no session spawned %v under its key", key, p.cur.argv)
+		}
+		if !strings.Contains(m.View(), "no session on feat/x") {
+			t.Errorf("%s should leave the reason showing, got:\n%s", key, m.View())
+		}
+	}
+	if childOf(m, orchestratorPane) != orch {
+		t.Error("restarting a train's pane must not disturb the orchestrator's own child")
+	}
+}
+
+// A pane outlives the user looking away, so nothing else reaps it: a lane that
+// leaves the rail — merged, or its worktree removed — would strand its viewer
+// child and pty with no way left to reach them.
+func TestVanishedLaneReapsItsPane(t *testing.T) {
+	wt := t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(sessionFixture(wt, wt))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	m = hostPane(t, m, "feat/beta", "sh", "-c", "sleep 30")
+
+	// The vanishing lane is also the selected one, so the reap and the
+	// selection resync have to compose.
+	mm := m.(Model)
+	mm.railCur, mm.paneCur = 2, "feat/beta"
+	m = mm
+	defer func() { cleanup(m) }()
+
+	viewer := childOf(m, "feat/beta")
+
+	only := &yard.Yard{Root: "/repo", Lanes: sessionFixture(wt, wt).Lanes[:1]}
+	m, _ = m.Update(refreshedMsg{multi: multiOf(only)})
+
+	mm = m.(Model)
+	if p := mm.paneFor("feat/beta"); p != nil {
+		t.Error("a pane whose lane left the rail should be stopped and dropped")
+	}
+	if !waitFor(func() bool { exited, _ := viewer.Exited(); return exited }) {
+		t.Error("the vanished lane's viewer child is still running")
+	}
+	if childOf(m, orchestratorPane) == nil {
+		t.Error("the orchestrator's pane is not a train and must never be reaped")
+	}
+	if mm.paneCur != mm.railKeyAt(mm.railCur) {
+		t.Errorf("paneCur %q and railCur %d (%q) disagree after the reap",
+			mm.paneCur, mm.railCur, mm.railKeyAt(mm.railCur))
+	}
+}
+
+// A regression check on the refactor itself: the Conductor tab must still host
+// the configured command, now in the orchestrator's own pane.
 func TestConductorStillHostsTheConfiguredCommand(t *testing.T) {
 	m := termModel(t, "cat")
 	defer func() { cleanup(m) }()
 
-	if got, want := strings.Join(m.(Model).termCur.argv, " "), "cat"; got != want {
-		t.Errorf("termCur.argv = %q, want %q", got, want)
+	if m.(Model).paneCur != orchestratorPane {
+		t.Errorf("the tab should open on the orchestrator pane, got %q", m.(Model).paneCur)
+	}
+	if got, want := strings.Join(specOf(m, orchestratorPane).argv, " "), "cat"; got != want {
+		t.Errorf("orchestrator pane argv = %q, want %q", got, want)
+	}
+}
+
+// hostPane starts a child in an extra pane the way openSession would, without
+// going through s — s resolves a real `claude` argv, which no test may spawn.
+// The model is a value, so the pointer method has to run on a bound copy; the
+// panes map itself is shared, so the new pane lands in the returned model.
+func hostPane(t *testing.T, m tea.Model, key string, argv ...string) tea.Model {
+	t.Helper()
+	mm := m.(Model)
+	mm.startChild(key, termSpec{argv: argv})
+	if mm.paneFor(key) == nil || mm.paneFor(key).term == nil {
+		t.Fatalf("could not host %v in pane %q", argv, key)
+	}
+	return mm
+}
+
+// Two panes must run at once, and a keystroke must reach only the one the
+// Conductor is showing — the whole point of keying them.
+func TestPanesCoexistAndInputGoesToTheSelectedOne(t *testing.T) {
+	m := termModel(t, "cat")
+	m = hostPane(t, m, "feat/alpha", "cat")
+	defer func() { cleanup(m) }()
+
+	orch, viewer := childOf(m, orchestratorPane), childOf(m, "feat/alpha")
+	if orch == nil {
+		t.Fatal("the orchestrator pane should still be hosting its own child")
+	}
+	if orch == viewer {
+		t.Fatal("the two panes are sharing one child")
+	}
+
+	for _, r := range "for-the-orchestrator" {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+
+	if !waitForScreen(orch, "for-the-orchestrator") {
+		t.Fatalf("the selected pane's child never echoed the input; screen was:\n%s", orch.Render())
+	}
+	if strings.Contains(viewer.Render(), "for-the-orchestrator") {
+		t.Errorf("input leaked into the unselected pane; screen was:\n%s", viewer.Render())
+	}
+}
+
+// Output messages carry the pane they came from, so one from a child a pane
+// has already let go of must not re-arm a watcher on its replacement.
+func TestTermOutputRoutesByPane(t *testing.T) {
+	m := termModel(t, "cat")
+	m = hostPane(t, m, "feat/alpha", "cat")
+	defer func() { cleanup(m) }()
+
+	orch, viewer := childOf(m, orchestratorPane), childOf(m, "feat/alpha")
+
+	if _, cmd := m.Update(termOutputMsg{key: "feat/alpha", t: viewer}); cmd == nil {
+		t.Error("a live pane's output should re-arm its own watcher")
+	}
+	if _, cmd := m.Update(termOutputMsg{key: "feat/alpha", t: orch}); cmd != nil {
+		t.Error("output from another pane's child must not re-arm this one")
+	}
+	if _, cmd := m.Update(termOutputMsg{key: "feat/gone", t: viewer}); cmd != nil {
+		t.Error("output for a pane that does not exist must be dropped")
+	}
+
+	// Likewise an exit: a child the pane no longer holds cannot mark it dead.
+	m2, _ := m.Update(termExitedMsg{key: "feat/alpha", t: orch, err: errStale})
+	if p := m2.(Model).paneFor("feat/alpha"); p.err != nil {
+		t.Errorf("a stale exit should not land on the pane, got %v", p.err)
+	}
+}
+
+var errStale = errors.New("stale")
+
+// s must select the train's own pane and leave the orchestrator's child
+// running. The worktree is missing so the failure path runs instead of a real
+// claude — the orchestrator has to survive that too.
+func TestOpenSessionKeepsTheOrchestratorPane(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "gone")
+	m := termModel(t, "cat")
+	m, _ = m.Update(refreshedMsg{multi: multiOf(sessionFixture(missing, missing))})
+	defer func() { cleanup(m) }()
+
+	orch := childOf(m, orchestratorPane)
+	if orch == nil {
+		t.Fatal("the Conductor tab should have started the orchestrator")
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("1")})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+
+	if childOf(m, orchestratorPane) != orch {
+		t.Error("s must not kill the orchestrator's child any more")
+	}
+	if exited, _ := orch.Exited(); exited {
+		t.Error("the orchestrator's child should still be running")
+	}
+	if got := m.(Model).paneCur; got != "feat/alpha" {
+		t.Errorf("paneCur = %q, want the selected train's branch", got)
+	}
+	if !strings.Contains(m.View(), "could not start") {
+		t.Errorf("the train's pane should show its own failure, got:\n%s", m.View())
+	}
+}
+
+// Looking away from a pane and coming back must not restart it: the child is
+// a client on a real session, and restarting it would throw the transcript
+// away. Pressing s on a train already hosting a live child reuses it.
+func TestOpenSessionReusesALivePane(t *testing.T) {
+	wt0, wt1 := t.TempDir(), t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(sessionFixture(wt0, wt1))})
+	m = hostPane(t, m, "feat/alpha", "cat")
+	defer func() { cleanup(m) }()
+
+	viewer := childOf(m, "feat/alpha")
+
+	// Away to the dashboard and back — the pane must be untouched throughout.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("1")})
+	if childOf(m, "feat/alpha") != viewer {
+		t.Fatal("looking away killed the pane")
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+
+	if childOf(m, "feat/alpha") != viewer {
+		t.Error("s should reuse the live pane, not restart it")
+	}
+	if mm := m.(Model); mm.tab != tabTerm || mm.paneCur != "feat/alpha" || !mm.termFocus {
+		t.Errorf("s should select and focus the pane, got tab %v paneCur %q focus %v",
+			mm.tab, mm.paneCur, mm.termFocus)
+	}
+}
+
+// A resize has to reach every pane, not just the visible one: an unselected
+// pane keeps running and would come back reflowed to a window that is gone.
+// `tput cols` asks the pty, so the answer proves the resize reached the
+// child — narrowed by the rail's fixed width, since termSize() always leaves
+// room for it beside the pane.
+func TestResizeReachesEveryPane(t *testing.T) {
+	argv := []string{"sh", "-c", "sleep 0.3; tput cols"}
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: argv})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	m = hostPane(t, m, "feat/alpha", argv...)
+	defer func() { cleanup(m) }()
+
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	wantCols := fmt.Sprint(100 - railWidth)
+
+	for _, key := range []string{orchestratorPane, "feat/alpha"} {
+		child := childOf(m, key)
+		if child == nil {
+			t.Fatalf("pane %q lost its child", key)
+		}
+		if !waitForScreen(child, wantCols) {
+			t.Errorf("pane %q never saw the new width; screen was:\n%s", key, child.Render())
+		}
+	}
+}
+
+// r and R act on the pane the Conductor is showing, and each pane keeps its
+// own resumable spec — the fresh flag must not leak between them.
+func TestRestartActsOnTheSelectedPaneOnly(t *testing.T) {
+	m := termModel(t, "sh", "-c", "sleep 5")
+	m = hostPane(t, m, "feat/alpha", "sh", "-c", "sleep 6")
+	mm := m.(Model)
+	mm.paneCur = "feat/alpha"
+	m = mm
+	defer func() { cleanup(m) }()
+
+	orch, viewer := childOf(m, orchestratorPane), childOf(m, "feat/alpha")
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX}) // release focus
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("R")})
+
+	if childOf(m, orchestratorPane) != orch {
+		t.Error("R restarted a pane the user was not looking at")
+	}
+	if childOf(m, "feat/alpha") == viewer {
+		t.Error("R should have restarted the selected pane")
+	}
+	if !specOf(m, "feat/alpha").fresh {
+		t.Error("R should have started the selected pane fresh")
+	}
+	if specOf(m, orchestratorPane).fresh {
+		t.Error("R must not mark another pane fresh")
+	}
+	// The pane keeps the resumable argv; only the exec'd form is stripped.
+	if got, want := strings.Join(specOf(m, "feat/alpha").argv, " "), "sh -c sleep 6"; got != want {
+		t.Errorf("pane argv after R = %q, want %q", got, want)
+	}
+	if got, want := strings.Join(m.(Model).startedCommand(), " "), "sh sleep 6"; got != want {
+		t.Errorf("startedCommand() after R = %q, want %q", got, want)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	if specOf(m, "feat/alpha").fresh {
+		t.Error("r should go back to resuming the selected pane")
+	}
+	if got, want := strings.Join(m.(Model).startedCommand(), " "), "sh -c sleep 6"; got != want {
+		t.Errorf("startedCommand() after r = %q, want %q", got, want)
 	}
 }
 
@@ -516,7 +867,7 @@ func TestStaleExitMessageDoesNotDisturbLiveTerminal(t *testing.T) {
 			if !ok {
 				return
 			}
-			armed = waitForTerm(out.t)
+			armed = waitForTerm(out.key, out.t)
 		}
 	}()
 
@@ -544,17 +895,17 @@ func TestStaleExitMessageDoesNotDisturbLiveTerminal(t *testing.T) {
 	if !m.(Model).termFocus {
 		t.Error("a stale exit message should not have cleared focus from the live terminal")
 	}
-	if m.(Model).termErr != nil {
-		t.Errorf("a stale exit message should not have set termErr, got %v", m.(Model).termErr)
+	if err := errOf(m, orchestratorPane); err != nil {
+		t.Errorf("a stale exit message should not have set the pane's error, got %v", err)
 	}
-	if m.(Model).term == nil {
+	if childOf(m, orchestratorPane) == nil {
 		t.Error("the live terminal should still be set")
 	}
 
 	// The matching half: a stale termOutputMsg must not re-arm a waiter for
 	// the retired terminal either, or duplicate waiters accumulate across
 	// restarts.
-	if _, staleCmd := m.Update(termOutputMsg{t: exited.t}); staleCmd != nil {
+	if _, staleCmd := m.Update(termOutputMsg{key: exited.key, t: exited.t}); staleCmd != nil {
 		t.Error("a stale termOutputMsg must not re-arm a waiter")
 	}
 }
@@ -596,8 +947,9 @@ func TestNoSpuriousExitsAcrossRepeatedRestarts(t *testing.T) {
 	// Done are both ready on a freshly re-armed waiter, so select can pick
 	// either), and Update is supposed to shrug that off. What must never
 	// happen is that message actually changing the model for the worse, so
-	// this snapshots termFocus/termErr for exactly that case before Update
-	// runs and only counts it if the stale message got through anyway.
+	// this snapshots termFocus and the pane's error for exactly that case
+	// before Update runs and only counts it if the stale message got through
+	// anyway.
 	drain := func(window time.Duration) {
 		deadline := time.After(window)
 		for {
@@ -605,18 +957,17 @@ func TestNoSpuriousExitsAcrossRepeatedRestarts(t *testing.T) {
 			case msg := <-msgCh:
 				var checkEffect, focusBefore, errNilBefore bool
 				if _, ok := msg.(termExitedMsg); ok {
-					if mm := m.(Model); mm.term != nil {
-						if exited, _ := mm.term.Exited(); !exited {
+					if child := childOf(m, orchestratorPane); child != nil {
+						if exited, _ := child.Exited(); !exited {
 							checkEffect = true
-							focusBefore = mm.termFocus
-							errNilBefore = mm.termErr == nil
+							focusBefore = m.(Model).termFocus
+							errNilBefore = errOf(m, orchestratorPane) == nil
 						}
 					}
 				}
 				m, cmd = m.Update(msg)
 				if checkEffect {
-					after := m.(Model)
-					if (focusBefore && !after.termFocus) || (errNilBefore && after.termErr != nil) {
+					if (focusBefore && !m.(Model).termFocus) || (errNilBefore && errOf(m, orchestratorPane) != nil) {
 						spurious++
 					}
 				}
@@ -642,7 +993,7 @@ func TestNoSpuriousExitsAcrossRepeatedRestarts(t *testing.T) {
 	if !m.(Model).termFocus {
 		t.Error("termFocus should be true after the last restart")
 	}
-	if m.(Model).termErr != nil {
-		t.Errorf("termErr should be nil after the last restart, got %v", m.(Model).termErr)
+	if err := errOf(m, orchestratorPane); err != nil {
+		t.Errorf("the pane's error should be nil after the last restart, got %v", err)
 	}
 }
