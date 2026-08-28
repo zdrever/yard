@@ -68,7 +68,10 @@ func SessionsDir() string {
 }
 
 // LoadSessions reads every live session from the registry. Stale entries whose
-// process has exited are dropped. Entries are returned newest-status-first.
+// process has exited are dropped, and attention files left behind by dead
+// sessions are pruned while we are here — a hard-killed session never fires
+// the hook that would have cleared its own. Entries are returned
+// newest-status-first.
 func LoadSessions() ([]Session, error) {
 	dir := SessionsDir()
 	if dir == "" {
@@ -81,24 +84,42 @@ func LoadSessions() ([]Session, error) {
 
 	attention, _ := LoadAttention()
 
+	// live and dead partition the registry's session ids by whether the pid
+	// behind each still exists; pruneAttention routes on the difference. A
+	// restarted session can appear on both sides under one id — its old
+	// registry file names a dead pid — and live wins.
+	live := make(map[string]bool)
+	dead := make(map[string]bool)
+	registryIntact := true
+
 	var out []Session
 	for _, path := range entries {
 		raw, err := os.ReadFile(path)
 		if err != nil {
+			registryIntact = false
 			continue // a session exiting mid-scan is normal, not an error
 		}
 		var s Session
 		if err := json.Unmarshal(raw, &s); err != nil {
+			registryIntact = false
 			continue
 		}
 		if !s.Live() {
+			if s.SessionID != "" {
+				dead[s.SessionID] = true
+			}
 			continue
+		}
+		if s.SessionID != "" {
+			live[s.SessionID] = true
 		}
 		if a, ok := attention[s.SessionID]; ok {
 			s.Attention = &a
 		}
 		out = append(out, s)
 	}
+
+	pruneAttention(attention, live, dead, registryIntact)
 
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].StatusUpdatedAt > out[j].StatusUpdatedAt

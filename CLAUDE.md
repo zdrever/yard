@@ -24,7 +24,9 @@ into lanes. See README.md for what it is and how it installs.
 message, or touch git. If a feature needs to write, it belongs in the
 orchestrator agent, not here. This is what makes the dashboard safe to leave
 running. The Terminal tab does not breach this: it hosts a child process the
-user chose, it does not grow write paths of its own.
+user chose, it does not grow write paths of its own. Neither does pruning
+stale files from yard's own attention drop directory: it deletes only records
+`LoadSessions` already ignores, so nothing the dashboard shows can change.
 
 ## Gates
 
