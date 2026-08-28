@@ -26,8 +26,8 @@ func main() {
 		dir          = flag.String("C", "", "run as if yard was started in this directory")
 		interval     = flag.Duration("interval", ui.DefaultInterval, "how often the TUI re-reads sessions and worktrees")
 		slowInterval = flag.Duration("slow-interval", ui.DefaultSlowInterval, "how often the TUI re-reads beads")
-		termCmd      = flag.String("term", "claude --agent yard --continue", "command run in the Terminal tab (empty to use $SHELL)")
-		relKey       = flag.String("release-key", ui.DefaultReleaseKey, "chord that takes focus back from the Terminal tab")
+		termCmd      = flag.String("term", "claude --agent yard --continue", "command run in the Conductor tab (empty to use $SHELL)")
+		relKey       = flag.String("release-key", ui.DefaultReleaseKey, "chord that takes focus back from the Conductor tab")
 		version      = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -105,7 +105,7 @@ func plainLaneRow(status, branch, git, session, beads string) string {
 // keep yard useful in a pipe once the TUI exists.
 func printPlain(w io.Writer, y *yard.Yard) {
 	fmt.Fprintf(w, "yard: %s\n\n", y.Root)
-	fmt.Fprintln(w, plainLaneRow("STATUS", "BRANCH", "GIT", "SESSION", "BEADS"))
+	fmt.Fprintln(w, plainLaneRow("STATUS", "BRANCH", "GIT", "SESSION", "CARS"))
 	for _, l := range y.Lanes {
 		session := "-"
 		if p := l.Primary(); p != nil {
@@ -130,7 +130,7 @@ func printPlain(w io.Writer, y *yard.Yard) {
 		fmt.Fprintln(w, plainLaneRow(l.Status(), l.Branch, ui.GitCell(l.Git), session, beads))
 	}
 
-	fmt.Fprintf(w, "\n%d untagged open beads", len(y.Untagged))
+	fmt.Fprintf(w, "\n%d untagged open cars", len(y.Untagged))
 	if len(y.Orphans) > 0 {
 		fmt.Fprintf(w, ", %d sessions outside any worktree", len(y.Orphans))
 	}
@@ -177,7 +177,7 @@ func printPlainMulti(w io.Writer, m *yard.Multi) {
 	}
 }
 
-// terminalCommand resolves what the Terminal tab runs. The default is the
+// terminalCommand resolves what the Conductor tab runs. The default is the
 // orchestrator agent, which is the whole point of having a terminal in here;
 // an empty value falls back to the user's login shell.
 //

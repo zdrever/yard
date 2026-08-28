@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -226,6 +228,13 @@ func TestFreshCommandStripsResumeFlags(t *testing.T) {
 }
 
 // R must start the child without the resume flags; r must keep them.
+//
+// termCur always keeps the resumable form — only startedCommand()'s report of
+// what actually ran (and the exec'd argv itself) get freshCommand applied.
+// That is what lets r put the resume flags back after an R; a version that
+// stored the stripped argv into termCur would make every later r replay the
+// already-stripped command, which is the regression the termCur.argv
+// assertion after R below is here to catch.
 func TestFreshRestartDropsResumeFlags(t *testing.T) {
 	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour,
 		TermCommand: []string{"sh", "-c", "sleep 5"}})
@@ -234,20 +243,35 @@ func TestFreshRestartDropsResumeFlags(t *testing.T) {
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
 	defer func() { cleanup(m) }()
 
-	if m.(Model).termFresh {
+	if m.(Model).termCur.fresh {
 		t.Error("opening the tab should resume, not start fresh")
+	}
+	if got, want := strings.Join(m.(Model).startedCommand(), " "), "sh -c sleep 5"; got != want {
+		t.Errorf("startedCommand() = %q, want %q", got, want)
 	}
 
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX}) // release focus
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("R")})
-	if !m.(Model).termFresh {
+	if !m.(Model).termCur.fresh {
 		t.Error("R should have started a fresh session")
+	}
+	if got, want := strings.Join(m.(Model).startedCommand(), " "), "sh sleep 5"; got != want {
+		t.Errorf("startedCommand() after R = %q, want %q", got, want)
+	}
+	// termCur.argv itself must stay the unstripped, resumable form — this is
+	// the assertion that would have caught the regression where R's stripped
+	// argv got written into termCur and stuck there for every later r.
+	if got, want := strings.Join(m.(Model).termCur.argv, " "), "sh -c sleep 5"; got != want {
+		t.Errorf("termCur.argv after R = %q, want %q (must stay resumable so r can restore it)", got, want)
 	}
 
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
-	if m.(Model).termFresh {
+	if m.(Model).termCur.fresh {
 		t.Error("r should go back to resuming")
+	}
+	if got, want := strings.Join(m.(Model).startedCommand(), " "), "sh -c sleep 5"; got != want {
+		t.Errorf("startedCommand() after r = %q, want %q", got, want)
 	}
 }
 
@@ -261,6 +285,202 @@ func TestFreshRestartOnlyAppliesToTerminalTab(t *testing.T) {
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("R")})
 	if m.(Model).term != nil {
 		t.Error("R on the Lanes tab should not spawn a terminal")
+	}
+}
+
+// sessionFixture is a local two-lane fixture for the s (open session) tests.
+// Unlike the shared fixture() in render_test.go, whose sessions carry no
+// SessionID, these carry real ids and worktree paths so sessionSpec has
+// something to resolve. PID is the test process's own — always live for the
+// duration of the test, without probing anything real.
+func sessionFixture(wt0, wt1 string) *yard.Yard {
+	return &yard.Yard{
+		Root: "/repo",
+		Lanes: []yard.Lane{
+			{
+				Branch:   "feat/alpha",
+				Worktree: yard.Worktree{Path: wt0},
+				Sessions: []yard.Session{{SessionID: "sess-alpha", PID: os.Getpid(), Status: "idle"}},
+			},
+			{
+				Branch:   "feat/beta",
+				Worktree: yard.Worktree{Path: wt1},
+				Sessions: []yard.Session{{SessionID: "sess-beta", PID: os.Getpid(), Status: "idle"}},
+			},
+		},
+	}
+}
+
+// sessionSpec must resolve the train under the cursor, not just lane 0 — the
+// cursor is moved with a real KeyMsg through Update so the key path is
+// exercised, not just the field.
+func TestSessionSpecResolvesTheSelectedTrain(t *testing.T) {
+	wt0, wt1 := t.TempDir(), t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(sessionFixture(wt0, wt1))})
+
+	spec, why := m.(Model).sessionSpec()
+	if why != "" {
+		t.Fatalf("lane 0 should resolve, got reason %q", why)
+	}
+	if got, want := strings.Join(spec.argv, " "), "claude --resume sess-alpha"; got != want {
+		t.Errorf("lane 0 argv = %q, want %q", got, want)
+	}
+	if spec.dir != wt0 {
+		t.Errorf("lane 0 dir = %q, want %q", spec.dir, wt0)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+
+	spec, why = m.(Model).sessionSpec()
+	if why != "" {
+		t.Fatalf("lane 1 should resolve, got reason %q", why)
+	}
+	if got, want := strings.Join(spec.argv, " "), "claude --resume sess-beta"; got != want {
+		t.Errorf("lane 1 argv = %q, want %q — sessionSpec picked the wrong train", got, want)
+	}
+	if spec.dir != wt1 {
+		t.Errorf("lane 1 dir = %q, want %q", spec.dir, wt1)
+	}
+}
+
+// Every degrading case must return an empty argv and a non-empty reason, and
+// must never panic.
+func TestSessionSpecDegrades(t *testing.T) {
+	wt := t.TempDir()
+	cases := []struct {
+		name string
+		y    *yard.Yard
+	}{
+		{
+			name: "no lanes at all",
+			y:    &yard.Yard{Root: "/repo"},
+		},
+		{
+			name: "empty sessions slice",
+			y: &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+				{Branch: "feat/x", Worktree: yard.Worktree{Path: wt}},
+			}},
+		},
+		{
+			name: "empty session id",
+			y: &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+				{Branch: "feat/x", Worktree: yard.Worktree{Path: wt},
+					Sessions: []yard.Session{{SessionID: "", PID: os.Getpid()}}},
+			}},
+		},
+		{
+			name: "session not live",
+			y: &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+				{Branch: "feat/x", Worktree: yard.Worktree{Path: wt},
+					Sessions: []yard.Session{{SessionID: "sess-x", PID: 0}}},
+			}},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+			m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+			m, _ = m.Update(refreshedMsg{multi: multiOf(c.y)})
+
+			spec, why := m.(Model).sessionSpec()
+			if len(spec.argv) != 0 {
+				t.Errorf("%s: expected an empty argv, got %v", c.name, spec.argv)
+			}
+			if why == "" {
+				t.Errorf("%s: expected a non-empty reason", c.name)
+			}
+		})
+	}
+}
+
+// Pressing s on a train with no session must not spawn anything, must leave
+// the tab alone, and must surface the reason in the view.
+func TestSKeyWithNoSessionShowsTheReason(t *testing.T) {
+	wt := t.TempDir()
+	y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+		{Branch: "feat/x", Worktree: yard.Worktree{Path: wt}},
+	}}
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	if mm.term != nil {
+		t.Error("no session on the train should mean no spawn")
+	}
+	if mm.tab != tabLanes {
+		t.Errorf("tab should stay on Trains, got %v", mm.tab)
+	}
+	if !strings.Contains(m.View(), "no session on feat/x") {
+		t.Errorf("the reason should show up in the view, got:\n%s", m.View())
+	}
+}
+
+// Pressing s against a worktree that no longer exists on disk must not spawn
+// claude — startChild's directory guard has to stop it before exec ever runs.
+func TestSKeyMissingWorktreeFailsBeforeSpawning(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "gone")
+	y := sessionFixture(missing, missing)
+
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	if mm.term != nil {
+		t.Fatal("a missing worktree must not spawn a real claude process")
+	}
+	if mm.termErr == nil {
+		t.Fatal("a missing worktree should set termErr")
+	}
+	if got, want := strings.Join(mm.termCur.argv, " "), "claude --resume sess-alpha"; got != want {
+		t.Errorf("termCur.argv = %q, want %q", got, want)
+	}
+	if mm.termCur.dir != missing {
+		t.Errorf("termCur.dir = %q, want %q", mm.termCur.dir, missing)
+	}
+	if !strings.Contains(m.View(), "could not start") {
+		t.Errorf("the failure should show up in the view, got:\n%s", m.View())
+	}
+}
+
+// s only opens a session from the Trains tab; on Cars it must be inert.
+func TestSKeyOnCarsTabDoesNothing(t *testing.T) {
+	wt0, wt1 := t.TempDir(), t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(sessionFixture(wt0, wt1))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	if mm.term != nil {
+		t.Error("s on the Cars tab should not spawn anything")
+	}
+	if mm.tab != tabBeads {
+		t.Errorf("s on the Cars tab should not change the tab, got %v", mm.tab)
+	}
+	if mm.notice != "" {
+		t.Errorf("s on the Cars tab should not set a notice, got %q", mm.notice)
+	}
+}
+
+// A regression check on the refactor itself: the Conductor tab must still
+// host the configured command, now via termCur rather than a bespoke field.
+func TestConductorStillHostsTheConfiguredCommand(t *testing.T) {
+	m := termModel(t, "cat")
+	defer func() { cleanup(m) }()
+
+	if got, want := strings.Join(m.(Model).termCur.argv, " "), "cat"; got != want {
+		t.Errorf("termCur.argv = %q, want %q", got, want)
 	}
 }
 

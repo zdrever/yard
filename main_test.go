@@ -82,7 +82,7 @@ func TestPrintPlainAlignsSessionColumn(t *testing.T) {
 // opening line as the per-repo group header, in repo order, rather than
 // inventing a second heading style. Regression coverage for the boundary
 // between repos matters here too, since a missing blank line would run one
-// repo's "N untagged open beads" straight into the next repo's heading.
+// repo's "N untagged open cars" straight into the next repo's heading.
 func TestPrintPlainMultiOneHeadingPerRepo(t *testing.T) {
 	m := &yard.Multi{Repos: []*yard.Yard{
 		testYard(),
@@ -113,7 +113,7 @@ func TestPrintPlainMultiOneHeadingPerRepo(t *testing.T) {
 	// The boundary between repos: the first repo's own trailing summary line,
 	// then exactly one blank separator, then the second repo's heading.
 	joined := buf.String()
-	sep := "\n0 untagged open beads\n\nyard: /other-repo\n"
+	sep := "\n0 untagged open cars\n\nyard: /other-repo\n"
 	if !strings.Contains(joined, sep) {
 		t.Fatalf("output missing expected repo boundary %q; got:\n%s", sep, joined)
 	}
@@ -163,4 +163,24 @@ func TestPrintPlainAlignsSessionColumnEastAsianWidth(t *testing.T) {
 	column(t, lines[3], "widget-session")
 	column(t, lines[4], "-")
 	column(t, lines[5], "-")
+}
+
+// Decision 8's "meaning must survive with colour off", pinned at the one
+// place it can regress. --plain is what a pipe, a script, and the
+// orchestrator agent read: a status carried by a colour or an icon rather
+// than by a word would arrive there as nothing at all. Assert both halves —
+// no escape sequences in the stream, and every status still spelled out.
+func TestPrintPlainCarriesNoEscapes(t *testing.T) {
+	var buf bytes.Buffer
+	printPlain(&buf, testYard())
+	out := buf.String()
+
+	if i := strings.IndexByte(out, 0x1b); i >= 0 {
+		t.Errorf("--plain emitted an escape sequence at byte %d:\n%q", i, out)
+	}
+	for _, word := range []string{"busy", "unattended"} {
+		if !strings.Contains(out, word) {
+			t.Errorf("status %q missing from --plain output:\n%s", word, out)
+		}
+	}
 }

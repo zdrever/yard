@@ -1,18 +1,31 @@
 # yard
 
-A dashboard for parallel agent work. One row per lane: which branch, which
-worktree, which Claude Code session is on it, what beads it carries, and which
-lanes are blocked waiting on you.
+A dashboard for parallel agent work. One row per train: which branch, which
+worktree, which Claude Code session is on it, what cars it carries, and which
+trains are blocked waiting on you.
 
 ```
-Lanes (10)   Beads (432)   ~/Code/work/ccc-v2/conduit-tms   ● 1 need you
+  Trains (14)    Cars (50)    Conductor    ~/Code/personal/yard  ! 4 need you
 
-  STATUS      BRANCH                                SESSION                   BEADS
-▍ attention   feat/manifest-run-sheet               manifest-routing-pdf      3 P0:1 P1:1
-  shell       feat/pull-delivery-hardening          conduit-tms-74            1 P1:1
-  idle        feat/subscription-audience-scope      subscription-audience-s…  2 P1:2
-  idle        main                                  manifest-charge-to-a… +2  –
-  unattended  fix/claim-heartbeat                   -                         1 P2:1
+  STATUS      BRANCH             GIT           CARS      feat/tui-cockpit
+> attention   feat/tui-cockpit   up30 down0    1 P1:1
+! attention   main               —             –         status     attention
+! attention   feat/session-rail  up29 down0    –         agent      yard-feat-tui-cockpit-10 · busy>
+! attention   feat/background-…  up2 down0     –                    -> Claude is waiting for your i…
+  unattended  feat/cars-filter…  up8 down6 *   –         git        30 ahead, 0 behind main
+  unattended  feat/cars-tree-s…  up4 down6 *   –         pr         —
+  unattended  feat/context-hea…  up18 down6 *  –         context    416,582 tokens
+  unattended  feat/open-sessio…  up14 down6 *  –         worktree   ~/Code/personal/yard.feat-tui-c>
+  unattended  feat/pr-state      up11 down6 *  –         head       27a3a9d0
+  unattended  feat/rename-trai…  up1 down6 *   –
+  unattended  feat/train-statu…  up23 down6 *  –         CARS
+  unattended  feat/train-theme   up29 down0    –         P1 yard-gcm                Rework the TUI …
+  unattended  fix/theme-review…  up30 down0 *  –
+  unattended  ops/resync-cockp…  up25 down0    –
+
+  49 untagged cars — press 2 to browse
+
+updated just now · ? help · q quit
 ```
 
 ## Why
@@ -40,18 +53,24 @@ it puts every dangerous operation in one reviewable place. To act, talk to the
 `yard` agent (see `agents/yard.md`), which tags beads, dispatches instructions
 to lane sessions via `SendMessage`, and reports what needs you.
 
-The Terminal tab is where that conversation happens — it hosts the agent
+The Conductor tab is where that conversation happens — it hosts the agent
 rather than reimplementing it, so the invariant holds: the dashboard still
 writes nothing of its own.
 
-## The Terminal tab
+Pressing `s` on a train's row opens that train's own Claude session in the
+Conductor pane the same way: it hosts `claude --resume <sessionId>` in the
+train's worktree, a second client on that session's transcript rather than
+the process itself. yard is choosing which child to host, not writing
+anything — no tagging, no dispatch, no git.
+
+## The Conductor tab
 
 Press `3` for a real terminal embedded in yard, running `claude --agent yard`
 by default. It is a genuine VT emulator on a pty, so full-screen programs work
 — Claude Code renders inside it exactly as it would in its own window.
 
-While the terminal has focus every key goes to the child, including `q` and
-the digits. **`ctrl+x` takes focus back**; `enter` gives it again.
+While the Conductor tab has focus every key goes to the child, including `q`
+and the digits. **`ctrl+x` takes focus back**; `enter` gives it again.
 
 `ctrl+x` is left-hand and is the one such chord that neither Claude Code nor
 zsh binds directly, so nothing in the agent is shadowed. The only cost is that
@@ -162,29 +181,31 @@ yard --closed             # include closed beads
 yard --all-repos          # every repo discovered from live session cwds, grouped
 yard --interval 2s        # fast tick: sessions and worktrees (default 5s)
 yard --slow-interval 1m   # how often beads are re-read (default 30s)
-yard --term "$SHELL"      # what the Terminal tab runs
-yard --release-key ctrl+f # chord that leaves the Terminal tab
+yard --term "$SHELL"      # what the Conductor tab runs
+yard --release-key ctrl+f # chord that leaves the Conductor tab
 ```
 
 `--all-repos` discovers repos from every live session's cwd (plus the one you
-started in), groups the Lanes tab by repo, and adds a REPO column to the
-Beads tab. The Terminal tab stays pinned to the repo you started in either
-way — it hosts one child process, not one per repo.
+started in). Each repo is its own railyard: the Trains tab groups by railyard
+and the Cars tab gains a REPO column. The Conductor tab stays pinned to the
+railyard you started in either way — it hosts one child process, not one per
+repo.
 
 ### Keys
 
 | key | |
 |---|---|
-| `1` `2` `3` `tab` | switch between Lanes, Beads and Terminal |
+| `1` `2` `3` `tab` | switch between Trains, Cars and Conductor |
 | `j` `k` `↑` `↓` | move |
 | `g` `G` | top / bottom |
 | `enter` | detail for the selected row |
-| `/` | filter beads (`esc` clears) |
+| `s` | open the selected train's Claude session in the Conductor |
+| `/` | filter cars (`esc` clears) |
 | `r` | refresh now |
 | `?` | help |
 | `q` | quit |
-| `ctrl+x` | take focus back from the terminal (`--release-key`) |
-| `r` / `R` | restart the terminal, resuming / fresh |
+| `ctrl+x` | take focus back from the conductor (`--release-key`) |
+| `r` / `R` | restart the conductor, resuming / fresh |
 
 ## Tagging beads onto lanes
 
@@ -194,7 +215,7 @@ A branch holds many beads, so the bead carries the branch — not the reverse:
 bd update <bead-id> --set-metadata branch=feat/manifest-run-sheet
 ```
 
-Anything untagged shows up in the Beads tab with an em-dash lane and in
+Anything untagged shows up in the Cars tab with an em-dash lane and in
 `--json` under `untagged[]`. In practice you ask the orchestrator agent to do
 this rather than running it by hand.
 

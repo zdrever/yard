@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
 
 	"github.com/zachdrever/yard/internal/yard"
 )
@@ -25,7 +26,8 @@ func fixture() *yard.Yard {
 					Attention: &yard.Attention{Message: "needs permission to use Bash"},
 				}},
 				Beads: []yard.Bead{
-					{ID: "conduit-tms-cbl.13", Title: "Fan-out has no audience filter", Priority: 1, Status: "in_progress"},
+					{ID: "conduit-tms-cbl", Title: "Broadcast fan-out", Priority: 1, Status: "in_progress"},
+					{ID: "conduit-tms-cbl.13", Title: "Fan-out has no audience filter", Priority: 1, Status: "in_progress", Parent: "conduit-tms-cbl"},
 				},
 				Git: &yard.GitState{Base: "main", Ahead: 3, Behind: 1, Dirty: true},
 			},
@@ -105,8 +107,29 @@ func render(t *testing.T, keys ...string) string {
 	return m.View()
 }
 
+// renderAt is render with the terminal size under the test's control, which is
+// what the width policy needs.
+func renderAt(t *testing.T, width, height int, keys ...tea.KeyMsg) string {
+	t.Helper()
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: height})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+	for _, k := range keys {
+		m, _ = m.Update(k)
+	}
+	return m.View()
+}
+
+func runeKey(s string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)} }
+
+var enterKey = tea.KeyMsg{Type: tea.KeyEnter}
+
 func TestLanesViewShowsJoinedRow(t *testing.T) {
-	out := render(t)
+	// Narrow enough that the list carries its own SESSION column: above the
+	// split threshold a status card takes the right-hand pane and the list
+	// drops that column, so the session name and the "+N more" marker live in
+	// the card instead and only the selected train would carry them.
+	out := renderAt(t, 95, 40)
 	for _, want := range []string{
 		"feat/manifest-run-sheet", // the lane
 		"manifest-routing-pdf",    // its session
@@ -149,7 +172,9 @@ func TestLanesViewShowsGitColumn(t *testing.T) {
 // visible columns, so a bug here would misplace SESSION on exactly this row
 // while leaving substring checks alone none the wiser.
 func TestLanesViewBlankGitCellStaysAligned(t *testing.T) {
-	out := render(t)
+	// Below the split threshold, so the list is the whole tab and still
+	// carries the SESSION column this test measures against.
+	out := renderAt(t, 99, 40)
 	lines := strings.Split(out, "\n")
 
 	var header string
@@ -209,7 +234,8 @@ func TestLanesViewOverflowingGitCellStaysAligned(t *testing.T) {
 	}
 
 	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
-	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	// List-only, so SESSION is still the column the shear would land in.
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 99, Height: 40})
 	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
 	out := m.View()
 
@@ -247,7 +273,8 @@ func TestLanesViewOverflowingGitCellStaysAligned(t *testing.T) {
 // not as a footer line. The BRANCH column on that row must read the em dash,
 // faint, and stay aligned with every other column.
 func TestLanesViewShowsOrphanRow(t *testing.T) {
-	out := render(t)
+	// List-only, so the row carries every column including SESSION.
+	out := renderAt(t, 99, 40)
 	if !strings.Contains(out, "loose-context") {
 		t.Fatalf("lanes view missing orphan session name\n---\n%s", out)
 	}
@@ -353,7 +380,9 @@ func TestLanesViewOrphanCarriesAttention(t *testing.T) {
 		},
 	}
 	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
-	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	// List-only: beside a detail pane the orphan's name is on the card too,
+	// and the first line carrying it would not be its table row.
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 99, Height: 40})
 	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
 	out := m.View()
 
@@ -405,7 +434,7 @@ func TestHeaderLanesCountIncludesOrphans(t *testing.T) {
 	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
 	out := m.View()
 
-	if !strings.Contains(out, "Lanes (3)") {
+	if !strings.Contains(out, "Trains (3)") {
 		t.Errorf("header should count real lanes plus orphans as 3\n---\n%s", out)
 	}
 }
@@ -431,7 +460,11 @@ func TestGitCell(t *testing.T) {
 }
 
 func TestBeadsViewListsTaggedAndUntagged(t *testing.T) {
-	out := render(t, "2")
+	// Narrow enough that the list carries its own TRAIN column, so the
+	// assertion does not depend on which row the sort order happens to put
+	// under the cursor (and therefore in the split view's detail pane) —
+	// but wide enough that the branch name in that column isn't truncated.
+	out := renderAt(t, 95, 40, runeKey("2"))
 	for _, want := range []string{
 		"conduit-tms-cbl.13",      // tagged onto a lane
 		"conduit-tms-ohxu",        // untagged backlog
@@ -461,14 +494,27 @@ func TestFilterNarrowsBeads(t *testing.T) {
 	}
 }
 
-func TestDetailViewShowsAttentionMessage(t *testing.T) {
+// The attention message must reach the user without a keypress. This test used
+// to press enter to open a full-width detail; above the split threshold enter
+// is now inert (decision 2), so what it actually proves is that the status card
+// beside the list carries the message anyway — which is the stronger claim, and
+// the one the rename records. The enter press stays to pin the inertness: it
+// must neither hide the message nor swap the list out for a modal.
+func TestTrainCardSurfacesAttentionWithoutAKeypress(t *testing.T) {
 	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if out := m.View(); !strings.Contains(out, "needs permission to use Bash") {
+		t.Errorf("the status card should surface the attention message\n---\n%s", out)
+	}
+
+	m, _ = m.Update(enterKey)
 	out := m.View()
 	if !strings.Contains(out, "needs permission to use Bash") {
-		t.Errorf("lane detail should surface the attention message\n---\n%s", out)
+		t.Errorf("enter must not hide the attention message\n---\n%s", out)
+	}
+	if !strings.Contains(out, "BRANCH") {
+		t.Errorf("enter must leave the split list in place\n---\n%s", out)
 	}
 }
 
@@ -476,7 +522,10 @@ func TestDetailViewShowsAttentionMessage(t *testing.T) {
 // breakdown"), naming the base branch rather than repeating the compact cell.
 func TestDetailViewShowsGitBreakdown(t *testing.T) {
 	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
-	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	// Below the split threshold, where enter opens the card full-width and
+	// the git line has room to render whole rather than being cut to the
+	// side pane's budget.
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 99, Height: 40})
 	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	out := m.View()
@@ -601,7 +650,7 @@ func TestViewSurvivesEmptyYard(t *testing.T) {
 		t.Error("empty yard should still render")
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
-	if out := m.View(); !strings.Contains(out, "no beads match") {
+	if out := m.View(); !strings.Contains(out, "no cars match") {
 		t.Errorf("empty beads tab should say so, got:\n%s", out)
 	}
 }
@@ -614,6 +663,22 @@ func TestViewSurvivesTinyTerminal(t *testing.T) {
 	_ = m.View()
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
 	_ = m.View()
+}
+
+// The Trains tab does its own column arithmetic — the list sizes a branch
+// column from whatever width it was handed, and the card sizes a title column
+// the same way — so it needs its own sweep across the degenerate widths. Zero
+// and one are in the list because a terminal reports them during a resize, and
+// enter is pressed because it swaps which of the two renderers is doing the
+// arithmetic.
+func TestTrainsTabSurvivesDegenerateWidths(t *testing.T) {
+	for _, w := range []int{0, 1, 2, 20, 53, 99, 100, 120} {
+		for _, h := range []int{0, 1, 5, 40} {
+			_ = renderAt(t, w, h)
+			_ = renderAt(t, w, h, enterKey)
+			_ = renderAt(t, w, h, runeKey("j"), enterKey)
+		}
+	}
 }
 
 // The GIT column landed without a matching cut to the width budget, pinning
@@ -746,12 +811,15 @@ func TestLanesViewFitsWidthBudget(t *testing.T) {
 // row after it. It scans to the end of the block rather than counting rows:
 // with group headers in the mix the row count is no longer derivable from the
 // fixture, and a count that drifts silently stops testing anything.
+// The header is found by BRANCH, not SESSION: SESSION is dropped from the
+// list whenever a status card sits beside it, which is every terminal
+// splitWidth columns and over. BRANCH is in the header in both modes.
 func laneTableBlock(t *testing.T, out string) (string, []string) {
 	t.Helper()
 	lines := strings.Split(out, "\n")
 	headerIdx := -1
 	for i, line := range lines {
-		if strings.Contains(line, "SESSION") {
+		if strings.Contains(line, "BRANCH") {
 			headerIdx = i
 			break
 		}
@@ -781,6 +849,379 @@ func TestTruncateAndPad(t *testing.T) {
 	}
 	if got := pad("abcdef", 3); got != "abcdef" {
 		t.Errorf("pad must never truncate, got %q", got)
+	}
+}
+
+func TestTreeRowsNestsChildrenUnderParents(t *testing.T) {
+	rows := []beadRow{
+		{Bead: yard.Bead{ID: "a"}},
+		{Bead: yard.Bead{ID: "b"}},
+		{Bead: yard.Bead{ID: "a.1", Parent: "a"}},
+		{Bead: yard.Bead{ID: "a.2", Parent: "a"}},
+		{Bead: yard.Bead{ID: "stray", Parent: "filtered-away"}},
+	}
+	want := []beadRow{
+		{Bead: yard.Bead{ID: "a"}, Depth: 0},
+		{Bead: yard.Bead{ID: "a.1"}, Depth: 1},
+		{Bead: yard.Bead{ID: "a.2"}, Depth: 1},
+		{Bead: yard.Bead{ID: "b"}, Depth: 0},
+		{Bead: yard.Bead{ID: "stray"}, Depth: 0},
+	}
+
+	got := treeRows(rows)
+	if len(got) != len(want) {
+		t.Fatalf("treeRows returned %d rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].ID != want[i].ID || got[i].Depth != want[i].Depth {
+			t.Errorf("row %d = %s@%d, want %s@%d",
+				i, got[i].ID, got[i].Depth, want[i].ID, want[i].Depth)
+		}
+	}
+}
+
+// Bead ids are only unique within one tracker, so two railyards can each hold
+// a bead named "a" — and a bead in one naming "a" as its Parent means its own
+// railyard's "a", never the other's. No parent/child edge may cross a
+// railyard boundary.
+//
+// Written against that contract rather than against visibleBeads' shape, so it
+// still fails if the per-railyard loop is ever folded back into one global
+// pass over every row.
+func TestTreeNeverNestsAcrossRailyards(t *testing.T) {
+	first := &yard.Yard{
+		Root: "/first",
+		Untagged: []yard.Bead{
+			{ID: "shared-id", Title: "in the first railyard", Status: "open"},
+			// A real child, in the same railyard as its parent — the control.
+			// Without it the test could pass on an implementation that had
+			// simply stopped nesting anything at all.
+			{ID: "true-child", Title: "same railyard", Status: "open", Parent: "shared-id"},
+		},
+	}
+	second := &yard.Yard{
+		Root: "/second",
+		Untagged: []yard.Bead{
+			{ID: "orphaned-child", Title: "names the other railyard's bead", Status: "open",
+				Parent: "shared-id"},
+		},
+	}
+
+	m, _ := renderMulti(t, []string{"2"}, first, second)
+	rows := m.visibleBeads()
+
+	byID := map[string]beadRow{}
+	for _, r := range rows {
+		byID[r.ID] = r
+	}
+	child, ok := byID["orphaned-child"]
+	if !ok {
+		t.Fatalf("the second railyard's bead is missing entirely: %+v", rows)
+	}
+	if child.Depth != 0 {
+		t.Errorf("a bead whose Parent lives in another railyard must render at the root, got depth %d", child.Depth)
+	}
+	if parent, ok := byID["shared-id"]; !ok || parent.Repo != "first" {
+		t.Fatalf("the first railyard's bead should still be present and its own: %+v", parent)
+	}
+	// The control: nesting still happens, just never across the boundary.
+	if kid, ok := byID["true-child"]; !ok || kid.Depth != 1 {
+		t.Errorf("a child in its parent's own railyard must still nest, got %+v", kid)
+	}
+}
+
+// A malformed tracker must cost the dashboard neither a row nor a hang.
+func TestTreeRowsSurvivesAParentCycle(t *testing.T) {
+	got := treeRows([]beadRow{
+		{Bead: yard.Bead{ID: "a", Parent: "b"}},
+		{Bead: yard.Bead{ID: "b", Parent: "a"}},
+	})
+	if len(got) != 2 {
+		t.Fatalf("a two-node cycle should still emit both rows, got %d", len(got))
+	}
+	seen := map[string]int{}
+	for _, r := range got {
+		seen[r.ID]++
+	}
+	if seen["a"] != 1 || seen["b"] != 1 {
+		t.Errorf("each row should appear exactly once, got %v", seen)
+	}
+}
+
+func TestCarsListIndentsChildrenUnderParents(t *testing.T) {
+	out := renderAt(t, 99, 40, runeKey("2"))
+	parent := strings.Index(out, "conduit-tms-cbl ")
+	child := strings.Index(out, "  conduit-tms-cbl.13")
+	if parent < 0 || child < 0 || parent > child {
+		t.Errorf("child should be indented directly under its parent\n---\n%s", out)
+	}
+}
+
+// 100 columns is the threshold for every tab. At or above it the detail sits
+// beside the list with no keypress; below it the tab is list-only and enter
+// restores the full-width detail.
+// detailField is the "priority" field row rendered by beadDetail. It, not the
+// bare word "priority", is what these tests look for: the header now shows
+// "sort: priority" on the Cars tab too (decision 3), and a plain substring
+// match on "priority" can no longer tell the two apart.
+const detailField = "priority   P"
+
+func TestCarsTabSplitsAtHundredColumns(t *testing.T) {
+	if out := renderAt(t, 100, 40, runeKey("2")); !strings.Contains(out, detailField) {
+		t.Errorf("at 100 columns the detail pane should sit beside the list\n---\n%s", out)
+	}
+	if out := renderAt(t, 99, 40, runeKey("2")); strings.Contains(out, detailField) {
+		t.Errorf("below 100 columns the Cars tab is list-only\n---\n%s", out)
+	}
+	if out := renderAt(t, 99, 40, runeKey("2"), enterKey); !strings.Contains(out, detailField) {
+		t.Errorf("enter should restore the full-width detail when collapsed\n---\n%s", out)
+	}
+
+	// Split, enter is inert: the list must not be swapped for a modal.
+	out := renderAt(t, 100, 40, runeKey("2"), enterKey)
+	if !strings.Contains(out, "TITLE") || !strings.Contains(out, detailField) {
+		t.Errorf("enter must leave the split layout alone\n---\n%s", out)
+	}
+}
+
+// Widening past the threshold with a stale detail flag must not leave the Cars
+// tab showing a full-width detail the split has made redundant.
+func TestResizeIntoSplitDropsTheStaleDetail(t *testing.T) {
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+	m, _ = m.Update(runeKey("2"))
+	m, _ = m.Update(enterKey)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	if out := m.View(); !strings.Contains(out, "TITLE") {
+		t.Errorf("widening should return to the split list\n---\n%s", out)
+	}
+}
+
+// Pressing enter while split must clear m.detail rather than just being
+// ignored, or a later narrowing resurrects a full-width detail the user
+// already dismissed with that same key.
+func TestEnterWhileSplitClearsDetailForALaterNarrowing(t *testing.T) {
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+	m, _ = m.Update(runeKey("2"))
+	m, _ = m.Update(enterKey)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(enterKey)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+	out := m.View()
+	if !strings.Contains(out, "TITLE") {
+		t.Errorf("narrowing after enter cleared the flag should show the list\n---\n%s", out)
+	}
+	if strings.Contains(out, detailField) {
+		t.Errorf("enter while split should have cleared the stale detail flag\n---\n%s", out)
+	}
+}
+
+// A plain widen-then-narrow resize, with no enter pressed in between, must
+// not resurrect a full-width detail opened at the earlier narrow width.
+// showFullDetail's old doc comment claimed the enter handler was the only
+// place m.detail is cleared, which is false: widening into split never goes
+// through that handler, so the flag survived the widen and resurfaced once
+// the terminal narrowed back below the split threshold with no keypress at
+// all. Covers both tabs, since the Cars tab (regression-tested by
+// TestResizeIntoSplitDropsTheStaleDetail and
+// TestEnterWhileSplitClearsDetailForALaterNarrowing) is not the tab that
+// carried the defect — the Trains tab is, and had no test of its own.
+func TestResizeWidenThenNarrowWithNoEnterDropsStaleDetail(t *testing.T) {
+	t.Run("cars tab", func(t *testing.T) {
+		var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+		m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+		m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+		m, _ = m.Update(runeKey("2"))
+		m, _ = m.Update(enterKey)
+		m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+		m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+		out := m.View()
+		if !strings.Contains(out, "TITLE") {
+			t.Errorf("narrowing back with no enter should show the list\n---\n%s", out)
+		}
+		if strings.Contains(out, detailField) {
+			t.Errorf("a stale full-width detail resurfaced\n---\n%s", out)
+		}
+	})
+
+	t.Run("trains tab", func(t *testing.T) {
+		var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+		m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+		m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+		m, _ = m.Update(enterKey)
+		m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+		m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+		out := m.View()
+		if !strings.Contains(out, "BRANCH") {
+			t.Errorf("narrowing back with no enter should show the list\n---\n%s", out)
+		}
+		if strings.Contains(out, trainCardField) {
+			t.Errorf("a stale full-width card resurfaced\n---\n%s", out)
+		}
+	})
+}
+
+func TestPaneWidthsFitTheirTotal(t *testing.T) {
+	for _, total := range []int{splitWidth, 120, 200} {
+		left, right := paneWidths(total)
+		if left < 40 || right < 30 {
+			t.Errorf("paneWidths(%d) = %d/%d, below the floors", total, left, right)
+		}
+		if left+right+2 > total {
+			t.Errorf("paneWidths(%d) = %d/%d, wider than the terminal", total, left, right)
+		}
+	}
+}
+
+// Below splitWidth, paneWidths is unreached by the Cars tab today, but a
+// second caller (the Trains tab) is coming, so it must stay total and
+// non-negative for the whole sub-threshold range rather than just the widths
+// splitPanes() currently gates on. The 40/30 floors do not apply down here —
+// the right floor wins and the left pane gets whatever remains — so only
+// non-negativity and fitting the total are asserted.
+func TestPaneWidthsNonNegativeBelowSplit(t *testing.T) {
+	for _, total := range []int{0, 1, 30, 60, 72, 99} {
+		left, right := paneWidths(total)
+		if left < 0 || right < 0 {
+			t.Errorf("paneWidths(%d) = %d/%d, negative", total, left, right)
+		}
+		if total >= 2 && left+right+2 > total {
+			t.Errorf("paneWidths(%d) = %d/%d, wider than the terminal", total, left, right)
+		}
+	}
+}
+
+// padANSI must count display columns, not bytes: pad() counts every escape in a
+// styled string as visible width, which is why the panes cannot use it. The
+// escape is written out rather than taken from lipgloss, which strips colour
+// when the tests run without a terminal.
+func TestPadANSIDiscountsEscapes(t *testing.T) {
+	const styled = "\x1b[38;5;147mab\x1b[0m"
+	got := padANSI(styled, 5)
+	if n := ansi.StringWidth(got); n != 5 {
+		t.Errorf("padANSI width = %d, want 5 (got %q)", n, got)
+	}
+	if pad(styled, 5) == got {
+		t.Error("pad() should have under-padded the styled string; the test proves nothing")
+	}
+}
+
+// truncANSIMark must never hand back a result wider than n, however narrow n
+// is — including narrower than the marker itself and n <= 0 — and it must
+// count a styled input's display width rather than its byte length.
+func TestTruncANSIMarkNeverExceedsWidth(t *testing.T) {
+	const styled = "\x1b[38;5;147mchanges requested · checks failing\x1b[0m"
+	for _, n := range []int{-3, 0, 1, 2, 5, 10, 20, 40, 100} {
+		got := truncANSIMark(styled, n)
+		if w := ansi.StringWidth(got); w > n && n > 0 {
+			t.Errorf("truncANSIMark(styled, %d) width = %d, exceeds n\n---\n%q", n, w, got)
+		}
+		if n <= 0 && got != "" {
+			t.Errorf("truncANSIMark(styled, %d) = %q, want empty", n, got)
+		}
+	}
+}
+
+// A value that already fits must come back untouched — no marker appended to
+// a string that was never cut.
+func TestTruncANSIMarkLeavesShortValuesAlone(t *testing.T) {
+	const short = "busy"
+	if got := truncANSIMark(short, 20); got != short {
+		t.Errorf("truncANSIMark(%q, 20) = %q, want unchanged", short, got)
+	}
+}
+
+// cardField's callers may hand in a value that has already been through
+// lipgloss — prStyle(...).Render(lanePRLine(l)), statusStyle(...).Render(...)
+// — and lipgloss emits its escape codes even around an empty string:
+// Render("") comes back as several bytes of SGR, not "". A guard that tests
+// the raw bytes sees those escapes as content and never shows the em-dash.
+//
+// The styled-empty value below is a literal escape string rather than an
+// actual styFaint.Render("") call on purpose: under `go test`, stdout is not
+// a TTY, so lipgloss's global renderer resolves to the ascii profile and
+// every Render() is the identity function — a test that called Render("")
+// would get back "" and assert nothing about the bug at all.
+func TestCardFieldTreatsAStyledEmptyValueAsUnavailable(t *testing.T) {
+	const styledEmpty = "\x1b[38;5;240m\x1b[0m" // what lipgloss returns for Render("")
+	if got := cardField("pr", styledEmpty, 60); !strings.Contains(got, "—") {
+		t.Errorf("cardField with styled-empty value = %q, want an em-dash", got)
+	}
+
+	// Negative half, so the positive one is not vacuous: a styled value that
+	// carries real text must render that text, not get swept into the same
+	// "empty" bucket just because it is wrapped in escapes.
+	const styledText = "\x1b[38;5;240mopen\x1b[0m"
+	got := cardField("status", styledText, 60)
+	if strings.Contains(got, "—") {
+		t.Errorf("cardField with styled non-empty value = %q, should not show the em-dash", got)
+	}
+	if !strings.Contains(got, "open") {
+		t.Errorf("cardField with styled non-empty value = %q, want it to keep its text", got)
+	}
+}
+
+// The left pane's cut is marked, not silent: a clipped line that stops dead
+// mid-word reads as the whole value, which is how a truncated bead title got
+// mistaken for a short one.
+func TestJoinPanesClipsAndPads(t *testing.T) {
+	out := joinPanes("aaaaaaaa\nbb\n", "R1\n", 4, 10)
+	want := "aaa>  R1\nbb\n"
+	if out != want {
+		t.Errorf("joinPanes = %q, want %q", out, want)
+	}
+}
+
+// sortRows must order siblings within their own level and never let that
+// sort spill across levels: a low-priority (or otherwise "first") child must
+// stay bound directly under its parent rather than floating to the front of
+// the whole list. Each order key below yields a different root permutation,
+// which is the point — a bug that ignores the order key entirely would still
+// pass a single-key test.
+func TestSortRowsOrdersWithinLevelOnly(t *testing.T) {
+	fixtureRows := func() []beadRow {
+		return []beadRow{
+			{Bead: yard.Bead{ID: "a-row", Priority: 2, Status: "bbb", UpdatedAt: "2023-06-01T00:00:00Z"}},
+			{Bead: yard.Bead{ID: "b-row", Priority: 0, Status: "ccc", UpdatedAt: "2024-06-01T00:00:00Z"}},
+			{Bead: yard.Bead{ID: "c-row", Priority: 1, Status: "aaa", UpdatedAt: "2022-06-01T00:00:00Z"}},
+			// The most urgent, most recent, alphabetically-first row of all —
+			// and it is a child. If sorting ever flattens the hierarchy, this
+			// is the row that will float to position 0.
+			{Bead: yard.Bead{ID: "a-row.child", Priority: 0, Status: "zzz", UpdatedAt: "2025-06-01T00:00:00Z", Parent: "a-row"}},
+		}
+	}
+
+	cases := []struct {
+		order sortOrder
+		want  []string
+	}{
+		{orderPriority, []string{"b-row", "c-row", "a-row", "a-row.child"}},
+		{orderStatus, []string{"c-row", "a-row", "a-row.child", "b-row"}},
+		{orderUpdated, []string{"b-row", "a-row", "a-row.child", "c-row"}},
+		{orderID, []string{"a-row", "a-row.child", "b-row", "c-row"}},
+	}
+
+	for _, tc := range cases {
+		rows := fixtureRows()
+		sortRows(rows, tc.order)
+		got := treeRows(rows)
+
+		if len(got) != len(tc.want) {
+			t.Fatalf("order %s: got %d rows, want %d", tc.order, len(got), len(tc.want))
+		}
+		for i, id := range tc.want {
+			if got[i].ID != id {
+				t.Errorf("order %s: row %d = %s, want %s", tc.order, i, got[i].ID, id)
+			}
+		}
+		for i, r := range got {
+			if r.ID == "a-row.child" && (i == 0 || got[i-1].ID != "a-row") {
+				t.Errorf("order %s: child floated away from directly under its parent: %v", tc.order, got)
+			}
+		}
 	}
 }
 
@@ -824,8 +1265,15 @@ func TestNonPositiveIntervalsFallBackToDefaults(t *testing.T) {
 // renderMulti sizes a model, hands it several repos, then applies keys.
 func renderMulti(t *testing.T, keys []string, ys ...*yard.Yard) (Model, string) {
 	t.Helper()
+	return renderMultiAt(t, 120, keys, ys...)
+}
+
+// renderMultiAt is renderMulti at a chosen width, for the tests that care
+// which side of the split threshold they are on.
+func renderMultiAt(t *testing.T, width int, keys []string, ys ...*yard.Yard) (Model, string) {
+	t.Helper()
 	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second, AllRepos: true})
-	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: 40})
 	m, _ = m.Update(refreshedMsg{multi: multiOf(ys...)})
 	for _, k := range keys {
 		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
@@ -841,7 +1289,7 @@ func TestLanesViewGroupsByRepo(t *testing.T) {
 	for _, want := range []string{
 		"/repo",             // the startup repo's group label
 		"/work/freight-ops", // the second repo's
-		"4 lanes",           // three lanes plus an orphan
+		"4 trains",          // three trains plus an orphan
 		"need you",          // each repo's own attention tally
 	} {
 		if !strings.Contains(out, want) {
@@ -854,7 +1302,9 @@ func TestLanesViewGroupsByRepo(t *testing.T) {
 // separate repos, and a single-repo table that grew a label would no longer be
 // the table the rest of these tests pin.
 func TestLanesViewOmitsGroupHeaderForOneRepo(t *testing.T) {
-	out := render(t)
+	// List-only: beside a status card the card's own worktree path would
+	// answer the "/repo" scan below without a group header existing.
+	out := renderAt(t, 99, 40)
 	_, rows := laneTableBlock(t, out)
 	for _, row := range rows {
 		if strings.Contains(row, "/repo") {
@@ -887,6 +1337,478 @@ func TestLaneCursorNeverSelectsGroupHeader(t *testing.T) {
 			if cur.laneRows()[cur.laneCur].header {
 				t.Fatalf("%q landed on a group header at row %d after %d presses", key, cur.laneCur, i+1)
 			}
+		}
+	}
+}
+
+// The header names the key ('o') alongside the order, per decision 3's "the
+// current order is shown in the header so the key is discoverable".
+func TestHeaderShowsCurrentOrderAndKey(t *testing.T) {
+	out := render(t, "2")
+	if !strings.Contains(out, "sort: priority (o)") {
+		t.Errorf("header should show the default order and the key that cycles it\n---\n%s", out)
+	}
+	out = render(t, "2", "o")
+	if !strings.Contains(out, "sort: status (o)") {
+		t.Errorf("'o' should cycle to the next order\n---\n%s", out)
+	}
+}
+
+// Without this, 'o' would leave the cursor on the same numeric row index
+// after the reshuffle, silently landing on a different bead than the one the
+// user had selected — and swapping the split pane's detail out from under
+// them.
+func TestReorderKeepsCursorOnTheSameBead(t *testing.T) {
+	cursorLine := func(out string) string {
+		for _, l := range strings.Split(out, "\n") {
+			// HasPrefix, not Contains: the cursor mark is ASCII now, so a
+			// row whose title happened to contain "> " would otherwise
+			// answer for the selected one.
+			if strings.HasPrefix(ansi.Strip(l), cursorMark) {
+				return l
+			}
+		}
+		return ""
+	}
+
+	before := cursorLine(render(t, "2"))
+	if !strings.Contains(before, "conduit-tms-ohxu") {
+		t.Fatalf("expected the default priority order to select ohxu first, got %q", before)
+	}
+
+	after := cursorLine(render(t, "2", "o"))
+	if !strings.Contains(after, "conduit-tms-ohxu") {
+		t.Errorf("reordering should keep the cursor on the same bead, got %q", after)
+	}
+}
+
+// The "Cars (N)" badge must count matches, not the ancestor chain a filter
+// keeps visible for context — otherwise a filter that hits exactly one bead
+// nested two levels deep would claim to have matched three.
+func TestHeaderCountReflectsMatchesNotAncestors(t *testing.T) {
+	out := render(t, "2", "/", "audience")
+	if !strings.Contains(out, "Cars (1)") {
+		t.Errorf("header should count only the match, not the dimmed ancestor kept for context\n---\n%s", out)
+	}
+}
+
+// filterRows is the '/' behaviour at the data layer: a match survives, and so
+// does every ancestor on its way to the root — dimmed, not dropped, since
+// that is the context the old flat-drop behaviour lost.
+func TestFilterRowsKeepsAncestorChainDimmed(t *testing.T) {
+	rows := []beadRow{
+		{Bead: yard.Bead{ID: "p", Title: "parent"}},
+		{Bead: yard.Bead{ID: "p.c", Title: "child needle", Parent: "p"}},
+		{Bead: yard.Bead{ID: "other", Title: "unrelated"}},
+	}
+	out := filterRows(rows, "needle")
+
+	byID := map[string]beadRow{}
+	for _, r := range out {
+		byID[r.ID] = r
+	}
+
+	if r, ok := byID["p.c"]; !ok || r.Dimmed {
+		t.Errorf("the match itself must be present and not dimmed: %+v", out)
+	}
+	if r, ok := byID["p"]; !ok || !r.Dimmed {
+		t.Errorf("the match's ancestor must be present and dimmed: %+v", out)
+	}
+	if _, ok := byID["other"]; ok {
+		t.Errorf("a row that is neither a match nor an ancestor of one must be dropped: %+v", out)
+	}
+}
+
+// End-to-end through the model: filtering on a child's title must keep its
+// parent's title on screen too, even though the parent's own text never
+// matched the query.
+func TestFilterKeepsAncestorChainVisible(t *testing.T) {
+	out := render(t, "2", "/", "audience")
+	if !strings.Contains(out, "conduit-tms-cbl.13") {
+		t.Errorf("filter should keep the match\n---\n%s", out)
+	}
+	if !strings.Contains(out, "Broadcast fan-out") {
+		t.Errorf("filter should keep the match's ancestor visible for context\n---\n%s", out)
+	}
+	if strings.Contains(out, "conduit-tms-ohxu") {
+		t.Errorf("a row that is neither a match nor an ancestor should still be dropped\n---\n%s", out)
+	}
+}
+
+func TestWrapLineBreaksOnWordBoundaries(t *testing.T) {
+	got := wrapLine("aaaa bbbb cccc", 9)
+	want := []string{"aaaa bbbb", "cccc"}
+	if len(got) != len(want) {
+		t.Fatalf("wrapLine = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("wrapLine[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+// A single token wider than the limit cannot be broken on a word boundary, so
+// wrapLine must hard-break it across rows instead — every row within the
+// limit, and no character lost, which is what tells this apart from a
+// truncating fallback.
+func TestWrapLineHardBreaksAnUnbreakableWord(t *testing.T) {
+	const word = "supercalifragilisticexpialidocious"
+	got := wrapLine(word, 10)
+	if len(got) < 2 {
+		t.Fatalf("a word wider than the limit should wrap across rows, got %v", got)
+	}
+	for i, l := range got {
+		if w := ansi.StringWidth(l); w > 10 {
+			t.Errorf("wrapLine[%d] = %q exceeds the limit (width %d)", i, l, w)
+		}
+	}
+	if joined := strings.Join(got, ""); joined != word {
+		t.Errorf("wrapping an unbreakable word must not lose characters: got %q, want %q", joined, word)
+	}
+}
+
+// The regression this guards: in split mode a long description line used to
+// truncate to ~41 columns with no way to read the rest, because 'enter' is
+// deliberately inert above the split threshold (decision 2). The fix is to
+// soft-wrap instead of truncate, so the tail of a long line must survive
+// intact, on a later row of the same pane.
+func TestLongDescriptionLinesSoftWrapInsteadOfTruncating(t *testing.T) {
+	long := "This description line is intentionally far longer than the detail " +
+		"pane's narrow column budget so it would previously have been cut off " +
+		"before ever reaching THEMARKER at its tail end."
+	y := &yard.Yard{
+		Root: "/repo",
+		Untagged: []yard.Bead{
+			{ID: "wrap-me", Title: "Needs wrapping", Priority: 1, Status: "open", Descriptio: long},
+		},
+	}
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 40}) // at the split threshold
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+	m, _ = m.Update(runeKey("2"))
+	out := m.View()
+
+	if !strings.Contains(out, "THEMARKER") {
+		t.Fatalf("a long description line should wrap, not truncate away its tail\n---\n%s", out)
+	}
+
+	lines := strings.Split(out, "\n")
+	startLine, endLine := -1, -1
+	for i, l := range lines {
+		if strings.Contains(l, "intentionally") {
+			startLine = i
+		}
+		if strings.Contains(l, "THEMARKER") {
+			endLine = i
+		}
+	}
+	if startLine == -1 || endLine == -1 {
+		t.Fatalf("expected both the start and the tail of the description present\n---\n%s", out)
+	}
+	if startLine == endLine {
+		t.Errorf("a long description line should wrap onto multiple rows, not stay on one\n---\n%s", out)
+	}
+}
+
+// trainCardField is the "worktree" field row rendered by trainCard. It, not
+// the branch name or the status word, is what these tests look for: those two
+// also appear in the train list, so a substring match on either cannot tell a
+// card-beside-the-list apart from a list on its own. This label appears only
+// in the card.
+const trainCardField = "worktree  "
+
+func TestTrainsTabSplitsAtHundredColumns(t *testing.T) {
+	if out := renderAt(t, 100, 40); !strings.Contains(out, trainCardField) {
+		t.Errorf("at 100 columns the status card should sit beside the list\n---\n%s", out)
+	}
+	if out := renderAt(t, 99, 40); strings.Contains(out, trainCardField) {
+		t.Errorf("below 100 columns the Trains tab is list-only\n---\n%s", out)
+	}
+	if out := renderAt(t, 99, 40, enterKey); !strings.Contains(out, trainCardField) {
+		t.Errorf("enter should restore the full-width card when collapsed\n---\n%s", out)
+	}
+
+	// Split, enter is inert: the list must not be swapped for a modal.
+	out := renderAt(t, 100, 40, enterKey)
+	if !strings.Contains(out, "BRANCH") || !strings.Contains(out, trainCardField) {
+		t.Errorf("enter must leave the split layout alone\n---\n%s", out)
+	}
+}
+
+// Selection follows the cursor with no keypress to confirm it, so moving down
+// must swap the card as well as the highlight. The markers are card-only in
+// split mode: the attention message and the "+N more" session marker both live
+// in the card once the list has dropped its SESSION column.
+func TestTrainCardFollowsTheCursor(t *testing.T) {
+	first := renderAt(t, 120, 40)
+	if !strings.Contains(first, "needs permission to use Bash") {
+		t.Errorf("the first train's card should be showing\n---\n%s", first)
+	}
+	if strings.Contains(first, "+1 more") {
+		t.Errorf("the first train has one session; nothing to count\n---\n%s", first)
+	}
+
+	second := renderAt(t, 120, 40, runeKey("j"))
+	if !strings.Contains(second, "+1 more") {
+		t.Errorf("moving down should show the second train's two sessions\n---\n%s", second)
+	}
+	if strings.Contains(second, "needs permission to use Bash") {
+		t.Errorf("the first train's attention message should be gone\n---\n%s", second)
+	}
+}
+
+// cardFixture is local on purpose: it pins the two extremes the shared
+// fixture() cannot carry at once — a train with no session, no PR and no
+// context reading, and a train with every source populated.
+func cardFixture() *yard.Yard {
+	tokens := 329723
+	fiveMinutesAgo := time.Now().Add(-5 * time.Minute).UnixMilli()
+	return &yard.Yard{
+		Root: "/repo",
+		Lanes: []yard.Lane{
+			{
+				Branch:   "feat/every-source",
+				Worktree: yard.Worktree{Path: "/repo.feat-every-source", Head: "abcdef0123456789"},
+				Sessions: []yard.Session{{
+					Name: "driver", Status: "busy",
+					StatusUpdatedAt: fiveMinutesAgo,
+					ContextTokens:   &tokens,
+				}},
+				PR: &yard.PR{
+					Number: 42, State: "OPEN", IsDraft: true,
+					ReviewDecision: "CHANGES_REQUESTED", ChecksState: "failure",
+				},
+				Beads: []yard.Bead{
+					{ID: "yard-abc.1", Title: "Loaded car", Priority: 1, Status: "open"},
+				},
+			},
+			{
+				Branch:   "feat/nothing-known",
+				Worktree: yard.Worktree{Path: "/repo.feat-nothing-known", Head: "0123456789abcdef"},
+				Beads: []yard.Bead{
+					{ID: "yard-abc.2", Title: "Unattended car", Priority: 2, Status: "open"},
+				},
+			},
+		},
+	}
+}
+
+// Every source degrades independently: one that cannot be read blanks its own
+// line's value and leaves the rest of the card standing. An omitted row would
+// read as a field that does not exist and a zero as a measurement of zero, so
+// the unavailable value is an em-dash and the row stays.
+func TestTrainCardDegradesFieldByField(t *testing.T) {
+	y := cardFixture()
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	// Wide enough that the right pane fits the longest field value intact:
+	// clipBlock trims a card line to its pane, which is right, but it would
+	// make these assertions about pane width rather than about the card.
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+
+	// unavailable renders the row cardField produces for a source it could not
+	// read, built from the same label padding the card uses.
+	unavailable := func(label string) string { return "  " + pad(label, 10) + " —" }
+
+	// The train with no session, no PR and no context reading. sortLanes puts
+	// the one with a live session first, so this is the second row.
+	m, _ = m.Update(runeKey("j"))
+	bare := m.View()
+	for _, want := range []string{
+		"feat/nothing-known",       // the branch still names the card
+		"unattended",               // Lane.Status() answers even with no session
+		"CARS",                     // the cars section survives
+		"Unattended car",           // and still lists them
+		unavailable("agent"),       // no session
+		unavailable("git"),         // no collector yet — a later lane fills it
+		unavailable("pr"),          // no PR joined onto the branch
+		unavailable("context"),     // no session, so no transcript to read
+		"/repo.feat-nothing-known", // the sources that DO answer still do
+	} {
+		if !strings.Contains(bare, want) {
+			t.Errorf("degraded card missing %q\n---\n%s", want, bare)
+		}
+	}
+
+	// The train with every source present. Only the git slot is blank, because
+	// nothing collects it yet.
+	m, _ = m.Update(runeKey("k"))
+	full := m.View()
+	for _, want := range []string{
+		"feat/every-source",
+		"driver",
+		"5m in status",
+		"#42 · open · draft · changes requested · checks failing",
+		"329,723 tokens",
+		"/repo.feat-every-source",
+		"abcdef01", // head, shortened
+		"Loaded car",
+	} {
+		if !strings.Contains(full, want) {
+			t.Errorf("populated card missing %q\n---\n%s", want, full)
+		}
+	}
+	for _, unwanted := range []string{
+		unavailable("agent"), unavailable("pr"), unavailable("context"),
+	} {
+		if strings.Contains(full, unwanted) {
+			t.Errorf("populated card should not blank %q\n---\n%s", unwanted, full)
+		}
+	}
+	if !strings.Contains(full, unavailable("git")) {
+		t.Errorf("the git slot renders blank until a later lane fills it\n---\n%s", full)
+	}
+}
+
+// The builders are total: each returns "" for a source it cannot read, and
+// none of them may dereference a nil pointer to find that out.
+func TestCardLineBuildersDegradeWithoutPanicking(t *testing.T) {
+	tokens := 1200
+	withSession := func(s yard.Session) yard.Lane { return yard.Lane{Sessions: []yard.Session{s}} }
+
+	agent := []struct {
+		name string
+		lane yard.Lane
+		want string
+	}{
+		{"no session", yard.Lane{}, ""},
+		{"named and busy", withSession(yard.Session{Name: "driver", Status: "busy"}),
+			"driver · busy · just now in status"},
+		{"status unknown", withSession(yard.Session{Name: "driver"}),
+			"driver · just now in status"},
+		{"two sessions", yard.Lane{Sessions: []yard.Session{
+			{Name: "a", Status: "busy"}, {Name: "b", Status: "idle"},
+		}}, "a · busy · just now in status  +1 more"},
+	}
+	for _, tc := range agent {
+		if got := laneAgentLine(tc.lane); got != tc.want {
+			t.Errorf("laneAgentLine(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	pr := []struct {
+		name string
+		lane yard.Lane
+		want string
+	}{
+		{"no pr", yard.Lane{}, ""},
+		{"bare", yard.Lane{PR: &yard.PR{Number: 7}}, "#7"},
+		{"open and passing", yard.Lane{PR: &yard.PR{
+			Number: 7, State: "OPEN", ChecksState: "success",
+		}}, "#7 · open · checks passing"},
+		{"everything", yard.Lane{PR: &yard.PR{
+			Number: 7, State: "MERGED", IsDraft: true,
+			ReviewDecision: "REVIEW_REQUIRED", ChecksState: "pending",
+		}}, "#7 · merged · draft · review required · checks pending"},
+		{"approved", yard.Lane{PR: &yard.PR{
+			Number: 7, State: "CLOSED", ReviewDecision: "APPROVED", ChecksState: "failure",
+		}}, "#7 · closed · approved · checks failing"},
+	}
+	for _, tc := range pr {
+		if got := lanePRLine(tc.lane); got != tc.want {
+			t.Errorf("lanePRLine(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	ctx := []struct {
+		name string
+		lane yard.Lane
+		want string
+	}{
+		{"no session", yard.Lane{}, ""},
+		{"session without a reading", withSession(yard.Session{Name: "driver"}), ""},
+		{"session with a reading", withSession(yard.Session{Name: "driver", ContextTokens: &tokens}),
+			"1,200 tokens"},
+	}
+	for _, tc := range ctx {
+		if got := laneContextLine(tc.lane); got != tc.want {
+			t.Errorf("laneContextLine(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// The git slot now has a source. A lane with no state read still blanks
+	// that one line — the degradation the card is built around — while a
+	// lane that has one reads in the same words the full-width detail used
+	// before the card subsumed it.
+	git := []struct {
+		name string
+		lane yard.Lane
+		want string
+	}{
+		{"no state read", yard.Lane{}, ""},
+		{"the base branch's own lane", yard.Lane{Git: &yard.GitState{IsBase: true}}, "default branch"},
+		{"ahead and behind", yard.Lane{Git: &yard.GitState{Ahead: 3, Behind: 1, Base: "main"}},
+			"3 ahead, 1 behind main"},
+		{"dirty", yard.Lane{Git: &yard.GitState{Ahead: 0, Behind: 0, Base: "main", Dirty: true}},
+			"0 ahead, 0 behind main · uncommitted changes"},
+	}
+	for _, tc := range git {
+		if got := laneGitLine(tc.lane); got != tc.want {
+			t.Errorf("laneGitLine(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A field value too wide for the card must be truncated with a visible
+// marker rather than left for clipBlock/joinPanes to cut silently, and a
+// value that already fits must be left completely alone.
+func TestTrainCardMarksTruncatedFieldValues(t *testing.T) {
+	y := cardFixture()
+	lane := y.Lanes[0] // feat/every-source: a fully populated agent and PR line
+
+	var m Model
+	// Narrow enough (value width = 30-fieldIndent = 17) that both the agent
+	// line ("driver · busy · 5m in status", 28 columns) and the PR line
+	// ("#42 · open · draft · changes requested · checks failing", far wider)
+	// overrun the field and must be cut — but wide enough that "head"'s
+	// 8-column shortened SHA fits untouched.
+	out := m.trainCard(lane, y, 30)
+
+	lines := strings.Split(out, "\n")
+	find := func(label string) string {
+		for _, l := range lines {
+			if strings.Contains(l, strings.TrimSpace(pad(label, 10))) {
+				return l
+			}
+		}
+		return ""
+	}
+
+	agentLine := find("agent")
+	if !strings.Contains(agentLine, ">") {
+		t.Errorf("a long agent line at a narrow width should end in the marker\n%q", agentLine)
+	}
+	prLine := find("pr")
+	if !strings.Contains(prLine, ">") {
+		t.Errorf("a long PR line at a narrow width should end in the marker\n%q", prLine)
+	}
+	headLine := find("head")
+	if strings.Contains(headLine, ">") {
+		t.Errorf("a short value that already fits must be left alone\n%q", headLine)
+	}
+	if !strings.Contains(headLine, "abcdef01") {
+		t.Errorf("head line should still carry the full shortened sha\n%q", headLine)
+	}
+}
+
+func TestFormatThousands(t *testing.T) {
+	cases := []struct {
+		in   int
+		want string
+	}{
+		{0, "0"},
+		{1, "1"},
+		{999, "999"},
+		{1000, "1,000"},
+		{1234567, "1,234,567"},
+		// A negative must not pick up a separator straight after its minus.
+		{-1234, "-1,234"},
+		{-100, "-100"},
+	}
+	for _, tc := range cases {
+		if got := formatThousands(tc.in); got != tc.want {
+			t.Errorf("formatThousands(%d) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
@@ -943,7 +1865,7 @@ func TestLanesViewRendersEmptyRepoHeader(t *testing.T) {
 	if !strings.Contains(out, "/empty") {
 		t.Errorf("an empty repo must still render its group header\n---\n%s", out)
 	}
-	if !strings.Contains(out, "0 lanes") {
+	if !strings.Contains(out, "0 trains") {
 		t.Errorf("the empty repo's header should say it has no lanes\n---\n%s", out)
 	}
 }
@@ -964,7 +1886,7 @@ func TestDetailViewWithOnlyGroupHeaders(t *testing.T) {
 func TestHeaderLanesCountExcludesGroupHeaders(t *testing.T) {
 	_, out := renderMulti(t, nil, fixture(), otherRepoFixture())
 	// fixture: 3 lanes + 1 orphan. otherRepoFixture: 1 lane + 1 orphan.
-	if !strings.Contains(out, "Lanes (6)") {
+	if !strings.Contains(out, "Trains (6)") {
 		t.Errorf("Lanes label should count 6 selectable rows, not 8 with headers\n---\n%s", out)
 	}
 }
@@ -992,8 +1914,8 @@ func TestHeaderShowsRepoCountAndSummedAttention(t *testing.T) {
 	}
 }
 
-// The Beads tab gains a REPO column in multi-repo mode (decision 11), between
-// ID and LANE, carrying the repo's short name.
+// The Cars tab gains a REPO column when more than one railyard is present,
+// between ID and TRAIN, carrying the railyard's short name.
 func TestBeadsViewShowsRepoColumn(t *testing.T) {
 	_, out := renderMulti(t, []string{"2"}, fixture(), otherRepoFixture())
 	if !strings.Contains(out, "REPO") {
@@ -1005,19 +1927,36 @@ func TestBeadsViewShowsRepoColumn(t *testing.T) {
 		}
 	}
 
-	lines := strings.Split(out, "\n")
-	var header string
-	for _, line := range lines {
-		if strings.Contains(line, "TITLE") {
-			header = line
-			break
+	// Column order is pinned in both layout modes. Above the split threshold
+	// the TRAIN column is dropped (decision 2 hands its columns to the detail
+	// pane), so there REPO's place is pinned against TITLE instead — the
+	// ordering is the same fact, checked against whichever column follows.
+	beadsHeader := func(out string) string {
+		t.Helper()
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "TITLE") {
+				return line
+			}
 		}
+		t.Fatalf("no cars header found\n---\n%s", out)
+		return ""
 	}
-	idIdx := strings.Index(header, "ID")
-	repoIdx := strings.Index(header, "REPO")
-	laneIdx := strings.Index(header, "LANE")
+
+	_, narrow := renderMultiAt(t, 99, []string{"2"}, fixture(), otherRepoFixture())
+	h := beadsHeader(narrow)
+	idIdx, repoIdx, laneIdx := strings.Index(h, "ID"), strings.Index(h, "REPO"), strings.Index(h, "TRAIN")
 	if !(idIdx < repoIdx && repoIdx < laneIdx) {
-		t.Errorf("REPO must sit between ID and LANE, header: %q", header)
+		t.Errorf("REPO must sit between ID and TRAIN, header: %q", h)
+	}
+
+	h = beadsHeader(out)
+	idIdx, repoIdx = strings.Index(h, "ID"), strings.Index(h, "REPO")
+	titleIdx := strings.Index(h, "TITLE")
+	if strings.Contains(h, "TRAIN") {
+		t.Errorf("the split layout drops the TRAIN column, header: %q", h)
+	}
+	if !(idIdx < repoIdx && repoIdx < titleIdx) {
+		t.Errorf("REPO must sit between ID and TITLE when split, header: %q", h)
 	}
 }
 
@@ -1040,6 +1979,34 @@ func TestBeadsViewFitsWidthBudgetWithRepoColumn(t *testing.T) {
 		for _, line := range strings.Split(out, "\n") {
 			if w := ansi.StringWidth(line); w > width {
 				t.Errorf("width %d: beads line %q is %d columns wide", width, line, w)
+			}
+		}
+	}
+}
+
+// Nothing in the frame may be wider than the terminal, the header included.
+// The tab strip, the railyard count and the sort indicator each landed
+// separately and each fits on its own; together, on a narrow terminal, they
+// did not. The header drops its optional segments instead of wrapping.
+func TestHeaderFitsWidthBudget(t *testing.T) {
+	for _, width := range []int{60, 70, 80, 100, 120} {
+		var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second, AllRepos: true})
+		m, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: 40})
+		m, _ = m.Update(refreshedMsg{multi: multiOf(fixture(), otherRepoFixture())})
+		// The Cars tab, where the sort indicator is the widest optional
+		// segment, and 'o' to prove a non-default order does not grow it.
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("o")})
+
+		header := strings.Split(m.View(), "\n")[0]
+		if w := ansi.StringWidth(header); w > width {
+			t.Errorf("width %d: header %q is %d columns wide", width, header, w)
+		}
+		// The tab strip is what the header exists for and must never be the
+		// thing that yields.
+		for _, want := range []string{"Trains", "Cars", "Conductor"} {
+			if !strings.Contains(header, want) {
+				t.Errorf("width %d: header dropped the tab strip: %q", width, header)
 			}
 		}
 	}
@@ -1235,5 +2202,148 @@ func TestHealthyRepoKeepsItsZeroBeadsWhenSiblingFails(t *testing.T) {
 	gotA := m.snap.For(repoA)
 	if len(gotA.Beads) != 1 || gotA.Beads[0].ID != "a-1" {
 		t.Errorf("the failing repo should still keep the beads it had, got %+v", gotA.Beads)
+	}
+}
+
+// rowFor returns the first rendered line containing want, which is how these
+// theme tests address a row without depending on its index in the window.
+func rowFor(t *testing.T, out, want string) string {
+	t.Helper()
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, want) {
+			return l
+		}
+	}
+	t.Fatalf("no row found containing %q\n---\n%s", want, out)
+	return ""
+}
+
+// The Trains list's two-column gutter carries the cursor on the selected row
+// and the row's own signal lamp on every other one. A lamp that measured more
+// than one column — an emoji, a block element, an ambiguous-width arrow —
+// would push STATUS and every column after it one place right on the
+// unselected rows only, which reads as a rendering glitch rather than as the
+// width bug it is. This pins the gutter's width and STATUS's start column,
+// not the lamp's identity.
+func TestSignalLampKeepsTheGutterTwoColumns(t *testing.T) {
+	check := func(t *testing.T, out string, cases map[string][2]string) {
+		t.Helper()
+		for key, want := range cases {
+			gutter, status := want[0], want[1]
+			row := rowFor(t, out, key)
+			if got := ansi.Strip(ansi.Cut(row, 0, laneCursorW)); got != gutter {
+				t.Errorf("row %q: gutter = %q, want %q (row: %q)", key, got, gutter, row)
+			}
+			if w := ansi.StringWidth(ansi.Cut(row, 0, laneCursorW)); w != laneCursorW {
+				t.Errorf("row %q: gutter width = %d, want %d (row: %q)", key, w, laneCursorW, row)
+			}
+			got := ansi.Strip(ansi.Cut(row, laneCursorW, laneCursorW+len(status)))
+			if got != status {
+				t.Errorf("row %q: STATUS at column %d = %q, want %q (row: %q)",
+					key, laneCursorW, got, status, row)
+			}
+		}
+	}
+
+	// 99 columns is below the split, so the list is the whole tab.
+	out := renderAt(t, 99, 40)
+	check(t, out, map[string][2]string{
+		"feat/manifest-run-sheet": {"> ", "attention"},  // selected
+		"main":                    {"~ ", "busy"},       // busy: lamp lit
+		"chore/cleanup-orphans":   {"  ", "unattended"}, // no lamp on a calm row
+		"loose-context":           {"  ", "idle"},       // orphan pseudo-lane
+	})
+
+	// Move the cursor off the attention row so its own lamp is what shows.
+	out = renderAt(t, 99, 40, runeKey("j"))
+	check(t, out, map[string][2]string{
+		"feat/manifest-run-sheet": {"! ", "attention"},
+		"main":                    {"> ", "busy"},
+	})
+}
+
+// Decision 8's ASCII rule, enforced at the source. A multi-byte rune here
+// would be measured differently by different Unicode width tables, and the
+// gutter has exactly one column to spend.
+func TestStatusIconsAreAsciiAndOneColumn(t *testing.T) {
+	for _, s := range []string{"attention", "busy", "shell", "idle", "unattended", "", "wedged"} {
+		icon := statusIcon(s)
+		if len(icon) > 1 {
+			t.Errorf("statusIcon(%q) = %q, %d bytes — want at most 1", s, icon, len(icon))
+		}
+		for i := 0; i < len(icon); i++ {
+			if icon[i] >= 0x80 {
+				t.Errorf("statusIcon(%q) = %q, byte %d is not ASCII", s, icon, i)
+			}
+		}
+		if w := runewidth.StringWidth(icon); w > 1 {
+			t.Errorf("statusIcon(%q) = %q, display width %d — want at most 1", s, icon, w)
+		}
+	}
+}
+
+// Meaning must survive with colour off. lipgloss renders plain under go test
+// — stdout is not a TTY, so the global renderer's profile is ascii — which is
+// exactly why this asserts on the stripped output: it is the same guarantee
+// --plain and a pipe rely on. It would catch a future change that replaced a
+// status word with its lamp.
+func TestStatusWordSurvivesWithoutColour(t *testing.T) {
+	plain := ansi.Strip(renderAt(t, 99, 40))
+	for _, word := range []string{"attention", "busy", "unattended", "idle"} {
+		if !strings.Contains(plain, word) {
+			t.Errorf("status %q does not appear as a word with styling stripped\n---\n%s", word, plain)
+		}
+	}
+}
+
+// A style colours text; it never injects a glyph. Anything a style adds to
+// the rendered string beyond escape sequences would be counted as a visible
+// column by every width budget in the package, since they all measure the
+// raw text before styling it.
+func TestStylesAddNoVisibleCharacters(t *testing.T) {
+	same := func(name, in, out string) {
+		t.Helper()
+		if got := ansi.Strip(out); got != in {
+			t.Errorf("%s(%q) rendered to %q with styling stripped, want %q", name, in, got, in)
+		}
+	}
+	for _, s := range []string{"attention", "busy", "shell", "idle", "unattended", ""} {
+		same("statusStyle", s, statusStyle(s).Render(s))
+	}
+	for _, s := range []string{"open", "in_progress", "blocked", "closed"} {
+		same("beadStatusStyle", s, beadStatusStyle(s).Render(s))
+	}
+	for _, s := range []string{"epic", "feature", "bug", "task"} {
+		same("issueTypeStyle", s, issueTypeStyle(s).Render(s))
+	}
+	for p := range 4 {
+		in := fmt.Sprintf("P%d", p)
+		same("priorityStyle", in, priorityStyle(p).Render(in))
+	}
+	const gitCell = "up3 down1 *"
+	same("gitStyle(nil)", gitCell, gitStyle(nil).Render(gitCell))
+	same("gitStyle", gitCell, gitStyle(&yard.GitState{Ahead: 3, Behind: 1, Dirty: true}).Render(gitCell))
+	const prLine = "#7 · open · checks failing"
+	same("prStyle(nil)", prLine, prStyle(nil).Render(prLine))
+	same("prStyle", prLine, prStyle(&yard.PR{Number: 7, State: "OPEN", ChecksState: "failure"}).Render(prLine))
+}
+
+// clipBlock's cut announces itself. Without the marker a detail-pane title
+// clipped at the pane edge reads as the whole title, and a reader has no way
+// to tell there was more.
+func TestClipBlockMarksTheCut(t *testing.T) {
+	const line = "conduit-tms-cbl.13  Fan-out has no audience filter"
+	const n = 20
+	out := strings.TrimSuffix(clipBlock(line+"\n", n), "\n")
+	if !strings.HasSuffix(out, ">") {
+		t.Errorf("clipBlock(%q, %d) = %q, want it to end in the cut marker", line, n, out)
+	}
+	if w := ansi.StringWidth(out); w > n {
+		t.Errorf("clipBlock(%q, %d) width = %d, exceeds the limit", line, n, w)
+	}
+	// A line that already fits comes back untouched — no marker on an uncut
+	// line.
+	if got := strings.TrimSuffix(clipBlock("short\n", n), "\n"); got != "short" {
+		t.Errorf("clipBlock on a fitting line = %q, want it unchanged", got)
 	}
 }

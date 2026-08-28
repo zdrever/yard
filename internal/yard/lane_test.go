@@ -70,7 +70,7 @@ func TestSessionsAttachToInnermostWorktree(t *testing.T) {
 		{PID: 4, Name: "elsewhere", CWD: "/somewhere/else"},
 	}
 
-	y := join("/repo", worktrees, sessions, nil)
+	y := joinWith("/repo", worktrees, sessions, nil, nil)
 
 	byBranch := map[string][]string{}
 	for _, l := range y.Lanes {
@@ -237,6 +237,35 @@ func TestSortLanesPutsUrgentFirst(t *testing.T) {
 		if lanes[i].Branch != w {
 			t.Fatalf("order = %v, want %v", branches(lanes), want)
 		}
+	}
+}
+
+func TestJoinAttachesPRByHeadRefName(t *testing.T) {
+	worktrees := []Worktree{
+		{Path: "/repo", Branch: "main"},
+		{Path: "/repo.feat-a", Branch: "feat/a"},
+	}
+	prs := map[string]PR{
+		"feat/a": {Number: 42, State: "OPEN", ChecksState: "success"},
+	}
+
+	y := joinWith("/repo", worktrees, nil, nil, prs)
+
+	var laneMain, laneA *Lane
+	for i := range y.Lanes {
+		switch y.Lanes[i].Branch {
+		case "main":
+			laneMain = &y.Lanes[i]
+		case "feat/a":
+			laneA = &y.Lanes[i]
+		}
+	}
+
+	if laneA == nil || laneA.PR == nil || laneA.PR.Number != 42 {
+		t.Fatalf("feat/a should carry PR 42, got %+v", laneA)
+	}
+	if laneMain == nil || laneMain.PR != nil {
+		t.Errorf("main should have no matching PR, got %+v", laneMain)
 	}
 }
 

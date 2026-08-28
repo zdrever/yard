@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,27 @@ func Truncate(s string, n int) string {
 		return "…"
 	}
 	return runewidth.Truncate(s, n-1, "") + "…"
+}
+
+// formatThousands renders an integer with thousands separators. Token counts
+// run to six and seven digits, and an unseparated run of them cannot be read
+// at a glance. The sign is split off first so a negative never picks up a
+// separator immediately after its minus.
+func formatThousands(n int) string {
+	s := strconv.Itoa(n)
+	sign := ""
+	if strings.HasPrefix(s, "-") {
+		sign, s = "-", s[1:]
+	}
+
+	var b strings.Builder
+	for i := range len(s) {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte(s[i])
+	}
+	return sign + b.String()
 }
 
 // Cell fits s into exactly n display columns: truncated with an ellipsis when

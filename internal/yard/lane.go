@@ -20,6 +20,7 @@ type Lane struct {
 	Worktree Worktree  `json:"worktree"`
 	Sessions []Session `json:"sessions"`
 	Beads    []Bead    `json:"beads"`
+	PR       *PR       `json:"pr,omitempty"`
 	Git      *GitState `json:"git,omitempty"`
 }
 
@@ -186,7 +187,16 @@ func loadFast(dir string) (root string, worktrees []Worktree, sessions []Session
 	return root, worktrees, sessions, nil
 }
 
+// join assembles the joined view, pulling PR state from its own cache.
+// Keyed on root rather than dir so the 60s cache stays shared across a
+// repo's worktrees instead of missing on every one.
 func join(root string, worktrees []Worktree, sessions []Session, snap *Snapshot) *Yard {
+	return joinWith(root, worktrees, sessions, snap, LoadPullRequests(root))
+}
+
+// joinWith is join with the PR set supplied, so the join itself can be
+// tested without shelling out to gh.
+func joinWith(root string, worktrees []Worktree, sessions []Session, snap *Snapshot, prs map[string]PR) *Yard {
 	y := &Yard{Root: root}
 
 	var beads []Bead
@@ -216,6 +226,13 @@ func join(root string, worktrees []Worktree, sessions []Session, snap *Snapshot)
 	byBranch := make(map[string]*Lane, len(y.Lanes))
 	for i := range y.Lanes {
 		byBranch[y.Lanes[i].Branch] = &y.Lanes[i]
+	}
+
+	for branch, pr := range prs {
+		if lane, ok := byBranch[branch]; ok {
+			pr := pr
+			lane.PR = &pr
+		}
 	}
 
 	// Sessions attach to the worktree that contains their cwd. Longest-prefix

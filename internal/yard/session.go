@@ -36,6 +36,14 @@ type Session struct {
 	// serializes it on the way out regardless — the asymmetry is deliberate,
 	// see its comment.
 	Attention *Attention `json:"-"`
+
+	// ContextTokens is the token occupancy of the session's context window, read
+	// from the last assistant message's usage in its transcript. It is an
+	// absolute count, not a percentage — see context.go's doc comment for why a
+	// percentage cannot be honestly computed. Nil means no figure could be
+	// derived: no transcript, an unreadable or empty file, or no assistant
+	// message carrying usage.
+	ContextTokens *int `json:"contextTokens,omitempty"`
 }
 
 // sessionAttention is the --json shape of an outstanding attention signal. It
@@ -150,6 +158,7 @@ func LoadSessions() ([]Session, error) {
 		if a, ok := attention[s.SessionID]; ok {
 			s.Attention = &a
 		}
+		s.ContextTokens = LoadContextTokens(s.CWD, s.SessionID)
 		out = append(out, s)
 	}
 

@@ -3,11 +3,13 @@ package ui
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
 
 	"github.com/zachdrever/yard/internal/term"
@@ -22,14 +24,43 @@ const (
 	tabTerm
 )
 
+// sortOrder is the key the Cars tree is currently sorted by within each
+// level. 'o' cycles it; priority is the default so a fresh dashboard reads
+// the same as it always has.
+type sortOrder int
+
+const (
+	orderPriority sortOrder = iota
+	orderStatus
+	orderUpdated
+	orderID
+)
+
+func (o sortOrder) String() string {
+	switch o {
+	case orderStatus:
+		return "status"
+	case orderUpdated:
+		return "updated"
+	case orderID:
+		return "id"
+	default:
+		return "priority"
+	}
+}
+
+func (o sortOrder) next() sortOrder {
+	return (o + 1) % 4
+}
+
 func (t tab) String() string {
 	switch t {
 	case tabBeads:
-		return "Beads"
+		return "Cars"
 	case tabTerm:
-		return "Terminal"
+		return "Conductor"
 	default:
-		return "Lanes"
+		return "Trains"
 	}
 }
 
@@ -51,6 +82,11 @@ type Model struct {
 	snap    *yard.MultiSnapshot
 	snapErr error
 
+	// notice is a transient line in the footer for a keypress that had
+	// nothing to do — not an error, just nothing to open. Cleared by the
+	// next key.
+	notice string
+
 	tab      tab
 	laneCur  int
 	beadCur  int
@@ -59,14 +95,16 @@ type Model struct {
 
 	filter    textinput.Model
 	filtering bool
+	order     sortOrder
 
 	// The embedded terminal is created lazily on first entry to its tab.
-	// termFocus decides whether keys go to the child or to yard.
+	// termFocus decides whether keys go to the child or to yard. termCur
+	// records what it is currently hosting — see termSpec and currentSpec.
 	term       *term.Terminal
 	termCmd    []string
 	termFocus  bool
 	termErr    error
-	termFresh  bool
+	termCur    termSpec
 	releaseKey string
 
 	width, height int
@@ -94,7 +132,7 @@ type Config struct {
 func New(cfg Config) Model {
 	ti := textinput.New()
 	ti.Prompt = "/"
-	ti.Placeholder = "filter beads"
+	ti.Placeholder = "filter cars"
 	ti.CharLimit = 80
 
 	// A non-positive duration reaches tea.Tick and fires immediately and
@@ -178,6 +216,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		// A detail opened at a narrow width has no meaning once the detail
+		// sits beside the list — leaving m.detail set here means a later
+		// narrowing resurfaces a full-width view the user never asked for a
+		// second time. This is the other place the flag has to die; see
+		// showFullDetail's doc comment.
+		if m.splitPanes() {
+			m.detail = false
+		}
 		if m.term != nil {
 			w, h := m.termSize()
 			m.term.Resize(w, h)
@@ -304,9 +350,16 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
+	m.notice = ""
+
 	switch msg.String() {
 	case "q", "ctrl+c":
 		return m, tea.Quit
+
+	case "s":
+		if m.tab == tabLanes {
+			return m.openSession()
+		}
 
 	case "?":
 		m.showHelp = !m.showHelp
@@ -330,6 +383,11 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.tab == tabBeads {
 			m.filtering = true
 			m.filter.Focus()
+		}
+
+	case "o":
+		if m.tab == tabBeads {
+			m.reorder()
 		}
 
 	case "r":
@@ -357,6 +415,17 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.term != nil {
 				m.termFocus = true
 			}
+			return m, nil
+		}
+		// While a tab is split, its detail already sits beside the list, so
+		// there is nothing for enter to open — but clear the flag rather than
+		// merely leaving it alone. Otherwise a detail set at a narrower size
+		// resurfaces full-width the next time the terminal narrows back, even
+		// though the user's last press of this key was meant to dismiss it.
+		// The Conductor returned above, so both remaining tabs carry a side
+		// pane and the tab no longer needs testing here.
+		if m.splitPanes() {
+			m.detail = false
 			return m, nil
 		}
 		m.detail = !m.detail
@@ -408,6 +477,27 @@ func (m *Model) set(v int) {
 		m.beadCur = v
 	}
 	m.clampCursors()
+}
+
+// reorder cycles the Cars sort order and keeps the cursor on the same bead
+// across the reshuffle that causes, rather than leaving it on whatever the
+// same numeric index now happens to be. Without this, 'o' silently swaps the
+// split pane's detail to an unrelated bead the user never selected.
+func (m *Model) reorder() {
+	var id string
+	if rows := m.visibleBeads(); m.beadCur >= 0 && m.beadCur < len(rows) {
+		id = rows[m.beadCur].ID
+	}
+	m.order = m.order.next()
+	if id == "" {
+		return
+	}
+	for i, r := range m.visibleBeads() {
+		if r.ID == id {
+			m.beadCur = i
+			return
+		}
+	}
 }
 
 // selectLane puts the lane cursor on target, snapping off a repo group header:
@@ -532,9 +622,16 @@ func (m Model) laneCount() int {
 // alike — narrowed by the filter box. The beads tab is a browser over the
 // whole tracker, not just over what happens to be on a lane.
 func (m Model) visibleBeads() []beadRow {
-	var rows []beadRow
+	q := strings.ToLower(strings.TrimSpace(m.filter.Value()))
+	var out []beadRow
+	// Sort, filter and tree run inside one railyard at a time, and the
+	// results are concatenated in repo order. A parent/child edge must never
+	// cross a railyard: bead ids are only unique within one tracker, so a
+	// single global pass would happily nest one repo's bead under another's
+	// that happens to share an id.
 	for _, y := range m.repos {
 		repo := filepath.Base(y.Root)
+		var rows []beadRow
 		for _, l := range y.Lanes {
 			for _, b := range l.Beads {
 				rows = append(rows, beadRow{Bead: b, Lane: l.Branch, Repo: repo})
@@ -543,32 +640,121 @@ func (m Model) visibleBeads() []beadRow {
 		for _, b := range y.Untagged {
 			rows = append(rows, beadRow{Bead: b, Repo: repo})
 		}
-	}
 
-	q := strings.ToLower(strings.TrimSpace(m.filter.Value()))
-	if q == "" {
-		return rows
-	}
-	var out []beadRow
-	for _, r := range rows {
-		// The repo name is in the haystack because "everything in
-		// conduit-tms" is the obvious query once the tab spans repos.
-		hay := strings.ToLower(strings.Join([]string{
-			r.ID, r.Title, r.Status, r.IssueType, r.Assignee, r.Lane, r.Repo,
-		}, " "))
-		if strings.Contains(hay, q) {
-			out = append(out, r)
+		// Sorted before the tree is built, not after: treeRows preserves
+		// input order and groups by shared Parent, so a stable sort of the
+		// flat slice orders each level independently without treeRows
+		// knowing sort exists.
+		sortRows(rows, m.order)
+		if q != "" {
+			rows = filterRows(rows, q)
 		}
+		out = append(out, treeRows(rows)...)
 	}
 	return out
+}
+
+// sortRows orders rows by the given key. Stable, so rows that tie keep the
+// relative order they already had (lane grouping, then priority/updated-at
+// from the data layer's own sortBeads).
+func sortRows(rows []beadRow, order sortOrder) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		switch order {
+		case orderStatus:
+			return a.Status < b.Status
+		case orderUpdated:
+			return a.UpdatedAt > b.UpdatedAt // most recently touched first
+		case orderID:
+			return a.ID < b.ID
+		default:
+			return a.Priority < b.Priority
+		}
+	})
+}
+
+// rowMatches reports whether a row's searchable fields contain the (already
+// lower-cased) query. The repo name is in the haystack because "everything in
+// conduit-tms" is the obvious query once the tab spans repos.
+func rowMatches(r beadRow, q string) bool {
+	hay := strings.ToLower(strings.Join([]string{
+		r.ID, r.Title, r.Status, r.IssueType, r.Assignee, r.Lane, r.Repo,
+	}, " "))
+	return strings.Contains(hay, q)
+}
+
+// filterRows narrows rows to the matches plus each match's ancestor chain,
+// dimmed. Dropping non-matching rows entirely — the old behaviour — loses a
+// hit's context; keeping the chain visible (just muted) is what replaces it.
+func filterRows(rows []beadRow, q string) []beadRow {
+	byID := make(map[string]beadRow, len(rows))
+	for _, r := range rows {
+		byID[r.ID] = r
+	}
+
+	match := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		if rowMatches(r, q) {
+			match[r.ID] = true
+		}
+	}
+
+	keep := make(map[string]bool, len(rows))
+	for id := range match {
+		// Walk toward the root, stopping the moment we reach a row already
+		// kept — that covers both a shared ancestor and a parent cycle,
+		// which would otherwise loop forever.
+		for id != "" && !keep[id] {
+			keep[id] = true
+			r, ok := byID[id]
+			if !ok {
+				break
+			}
+			id = r.Parent
+		}
+	}
+
+	var out []beadRow
+	for _, r := range rows {
+		if !keep[r.ID] {
+			continue
+		}
+		r.Dimmed = !match[r.ID]
+		out = append(out, r)
+	}
+	return out
+}
+
+// matchCount is how many rows actually matched, excluding ancestors kept only
+// for context. Outside a filter no row is dimmed, so this is just len(rows) —
+// the header badge must not inflate a filtered count with the chain it kept
+// visible around each hit.
+func matchCount(rows []beadRow) int {
+	n := 0
+	for _, r := range rows {
+		if !r.Dimmed {
+			n++
+		}
+	}
+	return n
 }
 
 type beadRow struct {
 	yard.Bead
 	Lane string
+
 	// Repo is the owning repository's short name — the full path is already
-	// on the Lanes tab's group header, and a table column has no room for it.
+	// on the Trains tab's group header, and a table column has no room for it.
 	Repo string
+
+	// Depth is how far this row is indented in the hierarchy, filled in by
+	// treeRows. The cursor indexes the same slice the tree produces, so tree
+	// order and cursor order stay identical without any extra state.
+	Depth int
+
+	// Dimmed marks a row kept only because it is a filter match's ancestor,
+	// not a match itself. Rendered muted so the hit still stands out.
+	Dimmed bool
 }
 
 // --- view ---
@@ -592,7 +778,7 @@ func (m Model) View() string {
 		b.WriteString(m.termView())
 		b.WriteString(m.termFooter())
 		return b.String()
-	case m.detail:
+	case m.showFullDetail():
 		b.WriteString(m.detailView())
 	case m.tab == tabLanes:
 		b.WriteString(m.lanesView())
@@ -604,37 +790,123 @@ func (m Model) View() string {
 	return b.String()
 }
 
+// showFullDetail reports whether the full-width detail should replace the list.
+// Both the Trains and the Cars tab carry their detail in a side pane whenever
+// the terminal is wide enough, and View() returns early for the Conductor
+// before ever consulting this — so the split alone decides, with no tab to
+// test. It also MASKS a stale m.detail rather than clearing it, which matters
+// because clearing is not exhaustive: the flag is cleared both by the enter
+// handler while split and by a resize into split (see the WindowSizeMsg
+// case), but that mask is still the floor underneath both — the last line of
+// defence for any path that sets m.detail without going through either of
+// them.
+func (m Model) showFullDetail() bool {
+	return m.detail && !m.splitPanes()
+}
+
+// tabPadW is the horizontal padding styTab and styTabActive add to a tab
+// label — two columns each side. The header measures its own RAW text before
+// styling, so this has to be added back by hand; measuring the styled strip
+// would count lipgloss' escapes as visible columns.
+const tabPadW = 4
+
+// headerSep separates the header's segments. Measured as well as rendered, so
+// it is spelled once.
+const headerSep = "  "
+
+// header is the tab strip plus whatever context fits beside it.
+//
+// It degrades rather than overflowing. The strip and the attention badge are
+// the header's reason to exist, so the optional segments go first when the
+// line will not fit: the sort indicator, then the count of railyards beyond
+// the startup one. Truncating the assembled line is the floor beneath both.
+//
+// Dropping the sort indicator is decision 3's "the current order is shown in
+// the header so the key is discoverable" degrading, not being violated: a
+// header that overflows and wraps onto a second row is less discoverable than
+// one that fits.
 func (m Model) header() string {
-	tabs := []string{}
-	for _, t := range []tab{tabLanes, tabBeads, tabTerm} {
-		label := t.String()
+	tabs := []tab{tabLanes, tabBeads, tabTerm}
+	labels := make([]string, len(tabs))
+	for i, t := range tabs {
+		labels[i] = t.String()
 		if t == tabBeads && len(m.repos) > 0 {
-			label = fmt.Sprintf("%s (%d)", label, len(m.visibleBeads()))
+			labels[i] = fmt.Sprintf("%s (%d)", labels[i], matchCount(m.visibleBeads()))
 		}
 		if t == tabLanes && len(m.repos) > 0 {
-			label = fmt.Sprintf("%s (%d)", label, m.laneCount())
-		}
-		if t == m.tab {
-			tabs = append(tabs, styTabActive.Render(label))
-		} else {
-			tabs = append(tabs, styTab.Render(label))
+			labels[i] = fmt.Sprintf("%s (%d)", labels[i], m.laneCount())
 		}
 	}
 
-	// The startup repo names the yard; the rest are a count. Spelling every
-	// root out would push the tab strip off a normal terminal, and the Lanes
-	// tab's group headers already name them all.
-	root := ""
+	// The startup railyard names the yard; the rest are a count. Spelling
+	// every root out would push the tab strip off a normal terminal, and the
+	// Trains tab's group headers already name them all.
+	root, more := "", ""
 	if len(m.repos) > 0 {
 		root = shortenPath(m.repos[0].Root)
 		if n := len(m.repos) - 1; n > 0 {
-			root += fmt.Sprintf("  +%d %s", n, plural(n, "repo", "repos"))
+			more = fmt.Sprintf("+%d %s", n, plural(n, "repo", "repos"))
 		}
 	}
 
-	line := strings.Join(tabs, "") + "  " + styFaint.Render(root)
+	order := ""
+	if m.tab == tabBeads {
+		order = fmt.Sprintf("sort: %s (o)", m.order)
+	}
+
+	badge := ""
 	if n := m.attentionCount(); n > 0 {
-		line += "  " + statusStyle("attention").Render(fmt.Sprintf("● %d need you", n))
+		// ASCII, and the same "!" the Trains list lights beside a row that
+		// needs a human. "●" is East-Asian-Ambiguous, so its measured width
+		// depends on the build's Unicode tables — not a thing to put in a
+		// header that sheds segments to fit.
+		badge = fmt.Sprintf("! %d need you", n)
+	}
+
+	rawWidth := func() int {
+		n := len(labels) * tabPadW
+		for _, l := range labels {
+			n += runewidth.StringWidth(l)
+		}
+		for _, seg := range []string{root, more, order, badge} {
+			if seg != "" {
+				n += runewidth.StringWidth(headerSep) + runewidth.StringWidth(seg)
+			}
+		}
+		return n
+	}
+	for _, seg := range []*string{&order, &more} {
+		if m.width <= 0 || rawWidth() <= m.width {
+			break
+		}
+		*seg = ""
+	}
+
+	var b strings.Builder
+	for i, t := range tabs {
+		if t == m.tab {
+			b.WriteString(styTabActive.Render(labels[i]))
+		} else {
+			b.WriteString(styTab.Render(labels[i]))
+		}
+	}
+	for _, seg := range []struct {
+		text  string
+		style lipgloss.Style
+	}{
+		{root, styFaint},
+		{more, styFaint},
+		{order, styFaint},
+		{badge, statusStyle("attention")},
+	} {
+		if seg.text != "" {
+			b.WriteString(headerSep + seg.style.Render(seg.text))
+		}
+	}
+
+	line := b.String()
+	if m.width > 0 {
+		line = truncANSIMark(line, m.width)
 	}
 	return line + "\n"
 }
@@ -684,6 +956,9 @@ const footerErrMinW = 24
 
 func (m Model) footer() string {
 	var tail []string
+	if m.notice != "" {
+		tail = append(tail, m.notice)
+	}
 	if !m.lastRefresh.IsZero() {
 		tail = append(tail, "updated "+agoPhrase(time.Since(m.lastRefresh)))
 	}
@@ -726,20 +1001,22 @@ func flattenLines(s string) string {
 
 func (m Model) helpView() string {
 	rows := [][2]string{
-		{"1 / 2 / 3 / tab", "switch between Lanes, Beads and Terminal"},
+		{"1 / 2 / 3 / tab", "switch between Trains, Cars and Conductor"},
 		{"j k ↑ ↓", "move"},
 		{"g G", "jump to top / bottom"},
-		{"enter", "toggle detail for the selected row"},
-		{"/", "filter beads (esc clears)"},
+		{"enter", "open detail; wide terminals already show it beside the list"},
+		{"s", "open the selected train's session in the Conductor"},
+		{"/", "filter cars, keeping ancestors dimmed (esc clears)"},
+		{"o", "cycle car sort: priority, status, updated, id"},
 		{"r", "refresh now"},
 		{"?", "toggle this help"},
 		{"q", "quit"},
 		{"", ""},
-		{"3", "open the Terminal tab (runs the orchestrator)"},
-		{"enter", "give the terminal focus"},
-		{m.releaseKey, "take focus back from the terminal"},
-		{"r", "restart the terminal, resuming its session"},
-		{"R", "restart the terminal with a fresh session"},
+		{"3", "open the Conductor tab (runs the orchestrator)"},
+		{"enter", "give the conductor focus"},
+		{m.releaseKey, "take focus back from the conductor"},
+		{"r", "restart the conductor, resuming its session"},
+		{"R", "restart the conductor with a fresh session"},
 	}
 	var b strings.Builder
 	b.WriteString(styTitle.Render("  keys") + "\n\n")
