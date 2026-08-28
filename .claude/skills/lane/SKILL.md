@@ -65,42 +65,67 @@ pretend otherwise.
 
 ## Crew
 
-A lane with no session is a parked train. Starting one needs a real TTY, which
-an agent does not have, so shell out to the terminal emulator:
+A lane with no session is a parked train. Start one as a detached background
+session, working directory set to the lane's worktree:
 
 ```bash
-/usr/bin/osascript <<'END'
-tell application "Terminal"
-  activate
-  do script "cd <worktree-path> && claude --agent conductor '/deliver <bead-id>'"
-end tell
-END
+cd <worktree-path> && claude --bg '/deliver <bead-id>' --agent conductor
 ```
+
+No TTY needed — `--bg` handles that itself. Verified by a probe on
+2026-08-28: the session survives its parent shell, reparented to the claude
+daemon (`TTY=??`); the CLI writes `~/.claude/sessions/<pid>.json` with a
+`sessionId` and a working `messagingSocketPath`; and the session shows up in
+`yard --json` joined to the tracked worktree — `kind: bg` surfaces with no
+yard code change.
 
 `--agent conductor` is what makes the lane radio the orchestrator instead of
 being polled (see `agents/conductor.md`). Check it resolves **before**
-crewing — `test -e ~/.claude/agents/conductor.md` — because a resolution
-failure happens inside the new window where nobody is reading. If it is
-missing, point the user at the README's symlink first; crewing a bare
-`claude` instead leaves a watch-only lane that looks identical to a crewed
-one in `yard --json`, so say so plainly if that is what you did.
+crewing — `test -e ~/.claude/agents/conductor.md` — because with a background
+session a resolution failure is even less visible than before: there is no
+window at all for anyone to notice it in. If it is missing, point the user at
+the README's symlink first; crewing a bare `claude` instead leaves a
+watch-only lane that looks identical to a crewed one in `yard --json`, so say
+so plainly if that is what you did.
 
-Two constraints:
+Do not call the lane crewed until registration is confirmed: check that
+`~/.claude/sessions/<pid>.json` exists, or that `yard --json` shows the
+session joined to the lane's worktree. A `yard --plain` check showing a
+session name rather than `-` is still a fine way to look, but the
+registry/JSON check is the criterion.
 
-- **This is Terminal.app only.** Check `TERM_PROGRAM` first; iTerm, Ghostty
-  and WezTerm each need their own scripting dialect.
-- **Apple events are blocked in the agent sandbox.** The failure is
-  misleading — `Terminal got an error: Application isn't running. (-600)`
-  while Terminal is plainly running, alongside `Connection Invalid error for
-  service com.apple.hiservices-xpcservice`. Re-run outside the sandbox.
+The user watches a crewed lane through the session rail on yard's Conductor
+tab — a narrow column down the left listing the orchestrator first, then
+every train. There is no window to notice a stalled session in; the
+conductor agent is what makes that safe, radioing the orchestrator instead of
+waiting to be noticed. The rail hosts a real client, though: moving the rail
+cursor onto the lane's train lazily spawns a viewer for it —
+`claude --resume <sessionId>` in that train's worktree, a second client on
+the session's transcript rather than the process itself — and `enter` gives
+it focus, which is how a human answers a checkpoint or permission prompt.
+From a plain terminal, `claude attach <jobId>` — as the CLI documents — does
+the same.
 
-Do not spawn a session onto a detached pty instead. It registers and is
-addressable by `SendMessage`, but the user can never attach to it, and
-`/deliver` stops at checkpoints expecting a human — so it stalls out of sight.
-`yard-9el` tracks doing this properly, with an upstream report path.
+The jobId comes from `claude agents`, which lists live sessions — pass
+`--all` to include ones that have already stopped. To stop a background
+session:
 
-Give the session a few seconds, then confirm with `yard --plain` that the lane
-shows a session name rather than `-`.
+```bash
+claude stop <jobId>
+```
+
+This vacuums the process, its registry file, key file, and socket — runtime
+artifacts only. The conversation itself is kept and resumable with
+`claude attach <jobId>`, per the CLI's own documentation; that part was not
+covered by the probe.
+
+Spawning needs write access to `~/.claude/jobs`, which the default agent
+sandbox denies — the first attempt fails with `EPERM`. Re-run outside it.
+
+Permission prompts for tool-using background tasks are unverified by the
+probe above. When crewing a lane whose work will need interactive permission
+grants, treat that path as unproven and say so when reporting the lane
+crewed.
 
 ## Retire
 
