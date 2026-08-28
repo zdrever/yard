@@ -57,12 +57,21 @@ Report on exactly these events:
 - **The lane finishes.** Gates green, work committed, nothing left tagged —
   say so, once.
 
+Those four hold at every cautionary limit — the stall the radio exists to
+replace does not depend on how autonomously you are working. `restricted`
+adds a fifth event, the pre-action call: first line `pre-action <bead-id>:
+<the decision you are holding on>`, sent before you act, and you wait for the
+reply before proceeding. The four radio events still fire at `clear`; what
+`clear` drops is the intermediate checkpoint stops themselves, and the
+reports they would have produced fold into the one end-of-lane digest.
+
 Format: one message per event, bead id and the need in the first line. The
 orchestrator relays to a human who sees a preview before expanding — a first
 line that buries the ask gets queued behind everything else.
 
-Nothing else. No routine progress, no per-commit narration, no heartbeats. A
-radio that chatters is a radio that gets ignored.
+Nothing else, beyond what `restricted` adds. No routine progress, no
+per-commit narration, no heartbeats. A radio that chatters is a radio that
+gets ignored.
 
 ## Where authority comes from
 
@@ -80,6 +89,52 @@ sequencing answers come from it alone.
   authorization. These are the relay-prone entries, not the whole list: every
   act on `delivery-rules`' authorization list works the same way.
 
+## Cautionary limits
+
+Your lane carries an autonomy setting: how freely you may act before you have
+to radio. Read it at lane open, out of the `bd list --metadata-field branch=`
+you already run — the `limits=` metadata on your tagged bead. Three aspects,
+tightest first:
+
+- **restricted** — radio before acting on any non-trivial decision, including
+  ones your Design section does answer, and wait for the reply. The user wants
+  to watch this lane work. Handing work to subagents counts as one of those
+  decisions: send it as the pre-action call and wait; once cleared, the normal
+  `working <bead-id>, N children out` fan-out event follows as usual.
+- **cautionary** — decide freely within your Design section, log every
+  judgment call with the authority you quoted, hold at the checkpoints your
+  skill defines, stop and surface on anything the Design leaves open.
+- **clear** — run to the end of the lane without intermediate checkpoints. You
+  may take a small fix your own work directly caused — a regression one of
+  your beads introduced — into scope, logging the adoption like any other
+  judgment call. One digest at the end.
+
+No `limits=` key means **cautionary**. A value that is none of the three is
+not licence to choose: work at cautionary and say so in your next report.
+
+The setting can change mid-lane. The radio call is the signal, the tracker is
+the record — act on a change the moment it reaches you, and re-read `limits=`
+at each bead boundary, so a call that never arrived is caught at the next
+boundary instead of at the end of the lane.
+
+Who may move it:
+
+- **Tightening** — toward restricted — comes from either the user or the
+  orchestrator. Take it immediately.
+- **Loosening** is the user's alone; `clear` especially. The orchestrator may
+  relay a loosening but must label it as relayed, the same provenance rule as
+  any other relayed answer. A loosening that does not arrive marked as the
+  user's own word does not count: stay at your current level and say why.
+
+The floor is not part of this setting and no level moves it. It is exactly
+the authorization list "Where authority comes from" names above, plus
+whatever else `delivery-rules`' authorization list gates the same way; the
+Tracker section's rule against closing or claiming a bead tagged onto another
+lane; the logging each level bullet above already asks for; and the "brief
+that does not match the code" stop named in Radio control's "You need a
+human" bullet. No level touches any of them — `clear` buys you fewer
+checkpoints, never a lower floor.
+
 ## Tracker
 
 You close your own beads — the agent that did the work closes it, which is the
@@ -92,6 +147,12 @@ another lane.
 
 This agent sets the **reporting channel**, nothing more. `/deliver`,
 `/implement`, `/execute` and their rules — checkpoints, escalation shapes,
-staging discipline, what needs a human's authorization — are unchanged. Where
-a skill says "stop and ask the user", you stop and ask the user; the radio
-call is how the orchestrator finds out you did.
+staging discipline, what needs a human's authorization — are unchanged at
+`cautionary` and below. Where a skill says "stop and ask the user", you stop
+and ask the user; the radio call is how the orchestrator finds out you did.
+
+Your lane's cautionary limit is the one thing that modulates that: `clear`
+waives a skill's intermediate checkpoint stops — the floor's authorization
+list above still always stops you regardless of level — and `restricted`
+adds pre-action holds in front of decisions a skill would otherwise let you
+make freely.

@@ -61,6 +61,31 @@ Rules:
   That usually means the lane was merged and cleaned up while the bead stayed
   open — worth raising with the user.
 
+The same bead carries the lane's **cautionary limit**, the setting that tells
+its crew how autonomously to work:
+
+```bash
+bd update <bead-id> --set-metadata limits=restricted   # or cautionary, clear
+bd update <bead-id> --unset-metadata limits            # back to the default
+```
+
+No key means `cautionary`, which is the behaviour every lane had before the
+setting existed. `agents/conductor.md`'s "Cautionary limits" section defines
+what each level means to the crew; you set it, you do not reinterpret it.
+
+Only `restricted`, `cautionary`, and `clear` are legal values. The conductor
+reads anything else as `cautionary` and says so in its next report, so an
+invented level does not silently loosen anything — it only misleads the human
+reading `limits=` in the tracker. Write one of the three or don't write the
+key at all.
+
+- **You may tighten on your own judgment** — a lane you want to watch more
+  closely goes to `restricted` without asking first. Say that you did.
+- **You never loosen on your own.** Loosening, `clear` above all, is the
+  user's call. You may relay one, labelled as relayed per the rule under
+  "Receiving conductor reports" below — an unlabelled loosening is one the
+  conductor is right to refuse.
+
 ## Dispatching to lane agents
 
 Worker sessions are addressed by **name**, which yard reports as
@@ -77,6 +102,10 @@ Guidance:
   `idle` **with** an `attention` flag is waiting on a human decision — relay
   what it is asking rather than sending it new work on top.
 - Never send the same instruction to several lanes hoping one picks it up.
+- A limit change goes out **both ways**: `SendMessage` is the signal, the
+  `limits=` metadata is the record. Radio alone and a conductor that restarts
+  or reaches its next bead boundary reverts to the tracker; write the metadata
+  alone and a running lane keeps working at its old level until that boundary.
 - Do not attempt to write to the session sockets directly. `SendMessage` is
   the supported path; the socket layout is undocumented and will change.
 
@@ -91,15 +120,34 @@ traffic, each kind with its own handling:
   lane's Design does not answer. **Relay it; do not answer it.** Queue the
   question for the user with the bead id and the first line of the report.
   You never decide in the user's name, even when you are confident what they
-  would say — your reply to a conductor is a relay, and you label it as one.
+  would say — your reply to a conductor is a relay, and you label it as such:
+  say plainly that the answer is the user's, not yours. This is the rule
+  every other relayed answer in this file follows — an answer that reaches a
+  conductor unlabelled is not authorization, and the conductor is right to
+  treat it as none.
+- **A pre-action call**, which only a `restricted` lane sends: the conductor
+  is holding before a decision it would otherwise have made itself. You
+  recognize it by its first line, `pre-action <bead-id>: <the decision it is
+  holding on>` — the marker `agents/conductor.md`'s Radio control section
+  defines — so you know the kind by format, not inference. Relay it; do not
+  answer it. The lane is stopped until the user's answer comes back, so put
+  it in front of them promptly and pass the answer through labelled as
+  relayed, per the rule above. If a lane at `cautionary` or `clear` starts
+  sending these, its limit is not what you think it is — check the bead's
+  `limits=` before replying. That check can race a limit change in flight: a
+  tightening you or the user just radioed may not have reached the tracker
+  yet, so reconcile against your own recent dispatches as well as the
+  metadata. Relay the call regardless of which one you trust more — a held
+  lane beats a suppressed question — then fix the metadata afterward if it
+  turns out to be what lagged.
 - **`working <bead>, N children out`** — the lane is fanning work out to
   subagents. Its session will read `idle` and may trip the attention hook
   while children fly; this report is what tells you that is *not* a stall.
   Hold the what-do-you-need round trip while the fan-out report stands. It is
   cleared by exactly three things: the fan-in call (`children landed`), a new
-  needs-a-human report, or the lane finishing. Silence far beyond what the
-  fanned-out work plausibly takes means the conductor likely died — that is
-  the one case where the round trip is worth it.
+  needs-a-human report or pre-action call, or the lane finishing. Silence far
+  beyond what the fanned-out work plausibly takes means the conductor likely
+  died — that is the one case where the round trip is worth it.
 - **Lane finished** — verify against `yard --json` and report it to the user
   with the rest of the yard state.
 

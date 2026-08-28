@@ -47,6 +47,26 @@ cp -rf source dest          # NOT: cp -r source dest
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
 
+## Cautionary limits
+
+Any session working a lane in this repo — crewed with the conductor agent or
+not — reads its lane's autonomy setting before starting: the `limits=`
+metadata on the bead tagged onto its branch
+(`bd list --metadata-field branch=<branch> --json --limit 0`).
+
+- `restricted` — radio or ask before acting on any non-trivial decision, even
+  ones the lane's Design answers, and wait for the answer.
+- `cautionary` — decide within the lane's Design, log every judgment call with
+  its authority, hold at checkpoints, stop and surface on gaps.
+- `clear` — run to lane end without intermediate checkpoints, adopting only
+  fixes your own work directly caused, logging the adoption; one digest at
+  the end.
+
+Absent means `cautionary`. The floor does not move with the level: no push,
+PR, merge or force push, no closing another lane's beads, provenance logged,
+and stop when the brief contradicts the code. `agents/conductor.md` holds the
+full contract and wins over this summary on any difference.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6cd5cc61 -->
 ## Beads Issue Tracker
 

@@ -35,6 +35,16 @@ Tag the one bead that names the lane's job:
 bd update <bead-id> --set-metadata branch=feat/<slug>
 ```
 
+The same bead can carry the lane's autonomy at tagging time:
+
+```bash
+bd update <bead-id> --set-metadata limits=clear   # restricted | cautionary | clear
+```
+
+Absent means `cautionary`, so set it only when the user wants this lane
+watched more closely or let run. `agents/conductor.md`'s "Cautionary limits"
+section is the contract; loosening to `clear` is the user's call, not yours.
+
 **For an epic, tag the epic and stop.** `/deliver` decides PR sequencing with
 the user and cuts its own per-feature branches; pre-tagging every child onto
 one branch fights it and produces a lane that claims work it will never do.
