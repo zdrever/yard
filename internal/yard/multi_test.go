@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -27,6 +28,19 @@ func initGitRepo(t *testing.T, dir string) {
 	t.Helper()
 	runGit(t, dir, "init")
 	runGit(t, dir, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init")
+}
+
+// currentBranch reads the checked-out branch name of dir, so a test can build
+// a canned PR whose headRefName actually matches the lane join produces,
+// without hardcoding whatever name git init picked as the default branch.
+func currentBranch(t *testing.T, dir string) string {
+	t.Helper()
+	cmd := exec.Command("git", "-C", dir, "branch", "--show-current")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git branch --show-current: %v", err)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // addWorktree adds a linked worktree of the repo at mainDir, at path, on a
@@ -319,6 +333,10 @@ func stubFailingBd(t *testing.T) {
 // substitute the sweep itself. Without it every lane renders a blank GIT cell,
 // which decision 6 reserves for a git failure that never happened.
 func TestLoadMultiSnapshotKeepsGitStateWhenTrackerFails(t *testing.T) {
+	// LoadMultiSnapshot reads the session registry now, and LoadSessions
+	// prunes attention files as it goes — never against the real ~/.claude.
+	t.Setenv("HOME", t.TempDir())
+
 	repoDir := t.TempDir()
 	initGitRepo(t, repoDir)
 	root, err := RepoRoot(repoDir)
@@ -378,6 +396,138 @@ func TestBuildAllKeepsGitStateWhenTrackerFails(t *testing.T) {
 	}
 }
 
+// BuildAll's real regression guard: it must not spawn gh at all by default,
+// on the ordinary (tracker succeeds) path.
+func TestBuildAllDoesNotSpawnGHByDefault(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tool scripts are POSIX shell")
+	}
+	t.Setenv("HOME", t.TempDir())
+
+	repoDir := t.TempDir()
+	initGitRepo(t, repoDir)
+	root, err := RepoRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	marker := filepath.Join(t.TempDir(), "gh-was-invoked")
+	stubTools(t, map[string]string{
+		"bd": "echo '[]'",
+		"gh": "touch " + marker + "\necho '[]'",
+	})
+
+	if _, err := BuildAll(root, false); err != nil {
+		t.Fatalf("BuildAll: %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("BuildAll must not spawn gh by default; marker stat err = %v", err)
+	}
+}
+
+// The opt-in half: WithPullRequests makes BuildAll spawn gh, and the PR it
+// returns reaches the repo's Lanes[].PR.
+func TestBuildAllWithPullRequestsSpawnsGH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tool scripts are POSIX shell")
+	}
+	t.Setenv("HOME", t.TempDir())
+
+	repoDir := t.TempDir()
+	initGitRepo(t, repoDir)
+	root, err := RepoRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := currentBranch(t, repoDir)
+
+	canned := `[{"number": 13, "state": "OPEN", "headRefName": "` + branch + `", "statusCheckRollup": []}]`
+	stubTools(t, map[string]string{
+		"bd": "echo '[]'",
+		"gh": "echo '" + canned + "'",
+	})
+
+	multi, err := BuildAll(root, false, WithPullRequests())
+	if err != nil {
+		t.Fatalf("BuildAll: %v", err)
+	}
+	if len(multi.Repos) != 1 {
+		t.Fatalf("expected exactly one repo, got %+v", multi.Repos)
+	}
+	lane := laneNamed(t, multi.Repos[0], branch)
+	if lane.PR == nil || lane.PR.Number != 13 {
+		t.Errorf("lane %q PR = %+v, want number 13", branch, lane.PR)
+	}
+}
+
+// gitOnlySnapshot's own half of the same rule: even when the tracker read
+// fails and BuildAll falls back to it, PR state stays opt-in.
+func TestBuildAllGitOnlySnapshotDoesNotSpawnGHByDefault(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tool scripts are POSIX shell")
+	}
+	t.Setenv("HOME", t.TempDir())
+
+	repoDir := t.TempDir()
+	initGitRepo(t, repoDir)
+	root, err := RepoRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	marker := filepath.Join(t.TempDir(), "gh-was-invoked")
+	stubTools(t, map[string]string{
+		"bd": "echo 'bd: no database' >&2\nexit 1",
+		"gh": "touch " + marker + "\necho '[]'",
+	})
+
+	multi, err := BuildAll(root, false)
+	if err == nil {
+		t.Fatal("a failing tracker read must still be reported")
+	}
+	if multi == nil || len(multi.Repos) != 1 {
+		t.Fatalf("the repo should still have joined via gitOnlySnapshot, got %+v", multi)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Errorf("gitOnlySnapshot must not spawn gh by default; marker stat err = %v", statErr)
+	}
+}
+
+// And its opt-in counterpart: WithPullRequests reaches the gitOnlySnapshot
+// fallback too, not just the ordinary loadSnapshot path.
+func TestBuildAllGitOnlySnapshotWithPullRequestsSpawnsGH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tool scripts are POSIX shell")
+	}
+	t.Setenv("HOME", t.TempDir())
+
+	repoDir := t.TempDir()
+	initGitRepo(t, repoDir)
+	root, err := RepoRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := currentBranch(t, repoDir)
+
+	canned := `[{"number": 17, "state": "OPEN", "headRefName": "` + branch + `", "statusCheckRollup": []}]`
+	stubTools(t, map[string]string{
+		"bd": "echo 'bd: no database' >&2\nexit 1",
+		"gh": "echo '" + canned + "'",
+	})
+
+	multi, err := BuildAll(root, false, WithPullRequests())
+	if err == nil {
+		t.Fatal("a failing tracker read must still be reported")
+	}
+	if multi == nil || len(multi.Repos) != 1 {
+		t.Fatalf("the repo should still have joined via gitOnlySnapshot, got %+v", multi)
+	}
+	lane := laneNamed(t, multi.Repos[0], branch)
+	if lane.PR == nil || lane.PR.Number != 17 {
+		t.Errorf("lane %q PR = %+v, want number 17", branch, lane.PR)
+	}
+}
+
 // addSubmodule adds the repo at subDir as a submodule of the repo at superDir,
 // under name. protocol.file.allow: git refuses a file:// submodule by default
 // since CVE-2022-39253, and this fixture is entirely local by design.
@@ -430,5 +580,63 @@ func TestDiscoverReposSkipsSubmoduleSessions(t *testing.T) {
 	}
 	if len(roots) != 1 || roots[0] != superRoot {
 		t.Errorf("roots = %v, want just the superproject %q", roots, superRoot)
+	}
+}
+
+// stubTools prepends a directory of fake executables onto PATH, each built
+// from a shell body. git stays reachable: the directory is prepended, not
+// substituted. Use it to pin what a loader sees from `bd` and `gh` at once,
+// which writeFakeGH's single-binary dir cannot do.
+func stubTools(t *testing.T, scripts map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestMultiSnapshotContextTokensIsNilReceiverSafe(t *testing.T) {
+	var ms *MultiSnapshot
+	if got := ms.ContextTokens(); got != nil {
+		t.Errorf("nil *MultiSnapshot.ContextTokens should return nil, got %+v", got)
+	}
+}
+
+// The reversal: LoadMultiSnapshot now reads the registry in BOTH branches, so
+// the transcript scan can ride the slow tick. allRepos is false here on
+// purpose — that is the branch the prohibition used to guard.
+func TestLoadMultiSnapshotGathersContextTokens(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tool scripts are POSIX shell")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	repoDir := t.TempDir()
+	initGitRepo(t, repoDir)
+	root, err := RepoRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSessionCWD(t, "s-ctx", root)
+	writeTranscript(t, transcriptPath(home, root, "s-ctx"), []string{
+		userLine(),
+		assistantLine(false, 1, 2, 3),
+	})
+	stubTools(t, map[string]string{"bd": "echo '[]'", "gh": "echo '[]'"})
+
+	ms, err := LoadMultiSnapshot(root, false, false)
+	if err != nil {
+		t.Fatalf("LoadMultiSnapshot: %v", err)
+	}
+	got := ms.ContextTokens()["s-ctx"]
+	if got == nil {
+		t.Fatalf("the slow tick should have gathered s-ctx's occupancy, got Context = %+v", ms.Context)
+	}
+	if want := 6; *got != want {
+		t.Errorf("occupancy = %d, want %d", *got, want)
 	}
 }

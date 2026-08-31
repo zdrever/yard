@@ -636,6 +636,95 @@ func TestSlowPathErrorKeepsLanes(t *testing.T) {
 	}
 }
 
+// A first refresh that fails before any snapshot ever existed must render an
+// explicit error state in the body, on both tabs — not the same "nothing
+// here" text a genuinely empty repo would show. m.repos stays nil in this
+// case (see the refreshedMsg handler), which is exactly the case the two
+// tabs' own empty-state guards cannot tell apart from an empty repo.
+func TestFirstRefreshErrorIsNotMistakenForEmpty(t *testing.T) {
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{err: errBoom{}})
+
+	out := m.View()
+	if strings.Contains(out, "no worktrees in this repository") {
+		t.Errorf("a first-refresh failure must not read as an empty repo\n---\n%s", out)
+	}
+	if !strings.Contains(out, "could not load") {
+		t.Errorf("body should say the load failed\n---\n%s", out)
+	}
+	if !strings.Contains(out, "boom") {
+		t.Errorf("error should still appear in the footer\n---\n%s", out)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+	out = m.View()
+	if strings.Contains(out, "no cars match") {
+		t.Errorf("a first-refresh failure must not read as an empty repo on the Cars tab\n---\n%s", out)
+	}
+	if !strings.Contains(out, "could not load") {
+		t.Errorf("Cars tab body should say the load failed\n---\n%s", out)
+	}
+}
+
+// A first refresh that fails before any snapshot ever existed must still
+// render an explicit error state once the user opens full-width detail on a
+// narrow terminal — not "nothing selected". This is the gap
+// TestFirstRefreshErrorIsNotMistakenForEmpty missed: it runs at width 120,
+// which is always split-pane mode (splitWidth is 100), so detailView's
+// full-width path — reached via showFullDetail(), true only when m.detail is
+// set and the terminal is below splitWidth — was never exercised. Width 60
+// forces split mode off; the "enter" key then sets m.detail and drives
+// View() into detailView() on both tabs.
+func TestFirstRefreshErrorInFullDetailIsNotMistakenForNothingSelected(t *testing.T) {
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 60, Height: 40})
+	m, _ = m.Update(refreshedMsg{err: errBoom{}})
+
+	// Trains tab: enter toggles m.detail, which routes View() through
+	// detailView() -> lanePane() with no snapshot ever having existed.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	out := m.View()
+	if strings.Contains(out, "nothing selected") {
+		t.Errorf("a first-refresh failure must not read as nothing selected in full detail\n---\n%s", out)
+	}
+	if !strings.Contains(out, "could not load") {
+		t.Errorf("full-width Trains detail should say the load failed\n---\n%s", out)
+	}
+
+	// Cars tab: same toggle, routed through detailView()'s beads branch.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	out = m.View()
+	if strings.Contains(out, "nothing selected") {
+		t.Errorf("a first-refresh failure must not read as nothing selected in full Cars detail\n---\n%s", out)
+	}
+	if !strings.Contains(out, "could not load") {
+		t.Errorf("full-width Cars detail should say the load failed\n---\n%s", out)
+	}
+}
+
+// Filtering can be engaged on the Cars tab before the first refresh ever
+// completes — the "/" handler has no gate on m.repos. The load-error state
+// must not swallow that box: it is drawn ahead of beadsView's own empty
+// check, so the fix has to preserve it rather than pre-empting beadsView
+// altogether.
+func TestFirstRefreshErrorKeepsActiveFilterBox(t *testing.T) {
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	m, _ = m.Update(refreshedMsg{err: errBoom{}})
+
+	out := m.View()
+	if !strings.Contains(out, "filter cars") {
+		t.Errorf("an active filter box must survive a first-refresh failure\n---\n%s", out)
+	}
+	if !strings.Contains(out, "could not load") {
+		t.Errorf("Cars tab body should still say the load failed\n---\n%s", out)
+	}
+}
+
 // A refresh built from a snapshot that a newer snapshot has already
 // superseded must be dropped, since the snapshot handler already issued its
 // own refresh for the newer one.

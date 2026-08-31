@@ -108,6 +108,39 @@ type Yard struct {
 type Snapshot struct {
 	Beads []Bead              `json:"beads"`
 	Git   map[string]GitState `json:"git,omitempty"`
+	// PRs is the repo's pull request state keyed by headRefName. It is
+	// loaded on the slow tick with the rest of the snapshot precisely so the
+	// fast-tick join never spawns `gh`: a network round trip is the slowest
+	// thing yard does, and it changes no faster than beads do.
+	PRs map[string]PR `json:"prs,omitempty"`
+}
+
+// BuildOption configures the one-shot Build and BuildAll entry points. The
+// zero value fetches no PR state — see WithPullRequests. Kept as a variadic
+// option rather than a new parameter so every existing call site keeps
+// compiling untouched (decision 3 pins Build's positional signature).
+type BuildOption func(*buildConfig)
+
+type buildConfig struct {
+	withPRs bool
+}
+
+// WithPullRequests opts a one-shot Build or BuildAll call into fetching PR
+// state from `gh`. Without it, neither spawns `gh` at all: the network round
+// trip a one-shot invocation can never amortise (the TTL cache lived at
+// process lifetime, see pr.go) is now paid only when asked for. LoadSnapshot
+// and LoadMultiSnapshot — the TUI's slow tick — always fetch PR state and
+// take no option, because they ride one cadence for the life of the process.
+func WithPullRequests() BuildOption {
+	return func(c *buildConfig) { c.withPRs = true }
+}
+
+func resolveBuildConfig(opts []BuildOption) buildConfig {
+	var c buildConfig
+	for _, opt := range opts {
+		opt(&c)
+	}
+	return c
 }
 
 // Build assembles the joined view for the repository containing dir.
@@ -117,15 +150,23 @@ type Snapshot struct {
 // (decision 12) — so --plain and --json carry git state for free. It reuses
 // the worktrees loadFast already read rather than asking `git worktree list`
 // a second time.
-func Build(dir string, includeClosed bool) (*Yard, error) {
-	root, worktrees, sessions, err := loadFast(dir)
+//
+// PR state is opt-in (WithPullRequests): by default Build never spawns `gh`,
+// so the agent-facing --json surface stays fast and offline.
+func Build(dir string, includeClosed bool, opts ...BuildOption) (*Yard, error) {
+	cfg := resolveBuildConfig(opts)
+	root, worktrees, sessions, err := loadFast(dir, nil)
 	if err != nil {
 		return nil, err
 	}
-	snap, err := loadSnapshot(dir, includeClosed, worktrees)
+	snap, err := loadSnapshot(dir, includeClosed, worktrees, cfg.withPRs)
 	if err != nil {
 		return nil, err
 	}
+	// The one-shot paths scan transcripts inline: they have no slow tick to
+	// ride, and agents/yard.md documents sessions[].contextTokens, so --json
+	// must still carry a figure.
+	scanContextTokens(sessions)
 	return join(root, worktrees, sessions, snap), nil
 }
 
@@ -133,18 +174,23 @@ func Build(dir string, includeClosed bool) (*Yard, error) {
 // containing dir: the tracker, then per-lane git state. Beads load first —
 // a tracker failure fails the snapshot outright — but a worktree listing
 // failure must not: it just yields no git state, per decision 6.
+//
+// This feeds the TUI's slow tick, so it always fetches PR state — the TUI
+// pays that cost once per slow tick, never per fast tick, and must not
+// regress just because the one-shot paths went opt-in.
 func LoadSnapshot(dir string, includeClosed bool) (*Snapshot, error) {
 	worktrees, err := LoadWorktrees(dir)
 	if err != nil {
 		worktrees = nil // decision 6: a git failure never fails the snapshot
 	}
-	return loadSnapshot(dir, includeClosed, worktrees)
+	return loadSnapshot(dir, includeClosed, worktrees, true)
 }
 
 // loadSnapshot is the shared body of LoadSnapshot: it takes worktrees the
 // caller already resolved so a Build call does not spawn `git worktree list`
-// twice in a row.
-func loadSnapshot(dir string, includeClosed bool, worktrees []Worktree) (*Snapshot, error) {
+// twice in a row. withPRs gates the one `gh` spawn per repo: false for the
+// one-shot paths by default, true for anything feeding the TUI.
+func loadSnapshot(dir string, includeClosed bool, worktrees []Worktree, withPRs bool) (*Snapshot, error) {
 	beads, err := LoadBeads(dir, includeClosed)
 	if err != nil {
 		return nil, err
@@ -152,6 +198,11 @@ func loadSnapshot(dir string, includeClosed bool, worktrees []Worktree) (*Snapsh
 	snap := &Snapshot{Beads: beads}
 	if worktrees != nil {
 		snap.Git = LoadGitStates(dir, worktrees)
+	}
+	if withPRs {
+		// Last, and deliberately: LoadBeads returning early on a tracker
+		// failure must not have already paid for a gh spawn.
+		snap.PRs = LoadPullRequests(dir)
 	}
 	return snap, nil
 }
@@ -161,7 +212,7 @@ func loadSnapshot(dir string, includeClosed bool, worktrees []Worktree) (*Snapsh
 // state, which is what the first paint does while the first tracker read is
 // still in flight.
 func BuildFrom(dir string, snap *Snapshot) (*Yard, error) {
-	root, worktrees, sessions, err := loadFast(dir)
+	root, worktrees, sessions, err := loadFast(dir, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -170,8 +221,11 @@ func BuildFrom(dir string, snap *Snapshot) (*Yard, error) {
 
 // loadFast gathers the sources cheap enough to re-read every fast tick:
 // registry files, attention signals, and `git worktree list`. No subprocess
-// here costs more than a git plumbing call.
-func loadFast(dir string) (root string, worktrees []Worktree, sessions []Session, err error) {
+// here costs more than a git plumbing call, and no file read here is
+// unbounded — the transcript scan behind contextTokens is slow-tick work and
+// no longer happens inside LoadSessions, so it is handed in instead. Nil is
+// the honest answer on the paths that have no snapshot yet.
+func loadFast(dir string, contextTokens map[string]*int) (root string, worktrees []Worktree, sessions []Session, err error) {
 	root, err = RepoRoot(dir)
 	if err != nil {
 		return "", nil, nil, err
@@ -180,18 +234,22 @@ func loadFast(dir string) (root string, worktrees []Worktree, sessions []Session
 	if err != nil {
 		return "", nil, nil, err
 	}
-	sessions, err = LoadSessions()
+	sessions, err = LoadSessions(contextTokens)
 	if err != nil {
 		return "", nil, nil, err
 	}
 	return root, worktrees, sessions, nil
 }
 
-// join assembles the joined view, pulling PR state from its own cache.
-// Keyed on root rather than dir so the 60s cache stays shared across a
-// repo's worktrees instead of missing on every one.
+// join assembles the joined view, taking PR state from the snapshot the slow
+// tick already loaded. A nil snapshot — or one loaded before PRs were
+// gathered — simply joins no PRs, the same way it joins no beads.
 func join(root string, worktrees []Worktree, sessions []Session, snap *Snapshot) *Yard {
-	return joinWith(root, worktrees, sessions, snap, LoadPullRequests(root))
+	var prs map[string]PR
+	if snap != nil {
+		prs = snap.PRs
+	}
+	return joinWith(root, worktrees, sessions, snap, prs)
 }
 
 // joinWith is join with the PR set supplied, so the join itself can be

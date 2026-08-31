@@ -126,7 +126,7 @@ func TestLoadSessionsPrunesStaleAttention(t *testing.T) {
 	deadFile := writeAttention(t, dir, "s-dead", now)
 	strayFile := writeAttention(t, dir, "s-stray", old)
 
-	sessions, err := LoadSessions()
+	sessions, err := LoadSessions(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestUnreadableRegistrySuppressesAgePrune(t *testing.T) {
 	strayFile := writeAttention(t, dir, "s-stray", old)
 	deadFile := writeAttention(t, dir, "s-dead", old)
 
-	if _, err := LoadSessions(); err != nil {
+	if _, err := LoadSessions(nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(strayFile); err != nil {

@@ -74,6 +74,16 @@ const laneFixedW = laneCursorW + LaneStatusW + LaneGitW + LaneSessionW + 4*len(L
 // Selection follows the cursor, so there is nothing to open and nothing to
 // dismiss — the same layout grammar the Cars tab uses.
 func (m Model) lanesView() string {
+	if m.repos == nil && m.err != nil {
+		// The very first refresh failed before any snapshot ever existed.
+		// laneRowCount() reads a nil m.repos exactly like a genuinely empty
+		// repo, which would say "no worktrees" here while the footer says
+		// "error: ..." — both signals in one frame, and the eye lands on the
+		// body. Once a snapshot exists this is never reached again: the
+		// refreshedMsg handler keeps m.repos on a later failure specifically
+		// so a transient error only touches the footer.
+		return styErr.Render("  could not load — see error below\n")
+	}
 	if m.laneRowCount() == 0 {
 		return styMuted.Render("  no worktrees in this repository\n")
 	}
@@ -96,6 +106,14 @@ func (m Model) lanesView() string {
 // helper, so the two renderings cannot drift apart the moment either gains a
 // field — which is the whole point of the card being one block.
 func (m Model) lanePane(width int) string {
+	if m.repos == nil && m.err != nil {
+		// Mirrors lanesView's own guard above. lanesView's split-pane call
+		// never reaches this — it already returned "could not load" before
+		// ever calling here — but detailView's full-width call goes straight
+		// to lanePane with no guard of its own, and without this check a
+		// failed first refresh reads as "nothing selected" instead.
+		return styErr.Render("  could not load — see error below\n")
+	}
 	rows := m.laneRows()
 	if m.laneCur < 0 || m.laneCur >= len(rows) {
 		return styMuted.Render("  nothing selected\n")
@@ -585,7 +603,14 @@ func (m Model) beadsView() string {
 		b.WriteString("  " + m.filter.View() + "\n")
 	}
 	if len(rows) == 0 {
-		b.WriteString(styMuted.Render("\n  no cars match\n"))
+		if m.repos == nil && m.err != nil {
+			// Same first-refresh-failure case as lanesView: an empty tree
+			// here reads identically whether nothing has loaded yet or the
+			// repo genuinely has no beads, so say which one it is.
+			b.WriteString(styErr.Render("\n  could not load — see error below\n"))
+		} else {
+			b.WriteString(styMuted.Render("\n  no cars match\n"))
+		}
 		return b.String()
 	}
 
@@ -763,6 +788,12 @@ func (m Model) detailView() string {
 
 	rows := m.visibleBeads()
 	if m.beadCur >= len(rows) {
+		if m.repos == nil && m.err != nil {
+			// Same first-refresh-failure case as beadsView: an empty tree
+			// here reads identically whether nothing has loaded yet or the
+			// repo genuinely has no beads, so say which one it is.
+			return styErr.Render("  could not load — see error below\n")
+		}
 		return styMuted.Render("  nothing selected\n")
 	}
 	return m.beadDetail(rows[m.beadCur], m.width)

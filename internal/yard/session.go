@@ -114,7 +114,14 @@ func SessionsDir() string {
 // sessions are pruned while we are here — a hard-killed session never fires
 // the hook that would have cleared its own. Entries are returned
 // newest-status-first.
-func LoadSessions() ([]Session, error) {
+//
+// contextTokens supplies context-window occupancy keyed by session id, rather
+// than being read here: the transcript tail scan is bounded at
+// transcriptMaxScanBytes per session, which is slow-tick work and must not be
+// paid on every fast tick. It is gathered once on the slow tick (see
+// contextMap) and handed in. A nil map yields no figures at all, which is what
+// the first paint shows before the first snapshot lands.
+func LoadSessions(contextTokens map[string]*int) ([]Session, error) {
 	dir := SessionsDir()
 	if dir == "" {
 		return nil, nil
@@ -158,7 +165,7 @@ func LoadSessions() ([]Session, error) {
 		if a, ok := attention[s.SessionID]; ok {
 			s.Attention = &a
 		}
-		s.ContextTokens = LoadContextTokens(s.CWD, s.SessionID)
+		s.ContextTokens = contextTokens[s.SessionID]
 		out = append(out, s)
 	}
 

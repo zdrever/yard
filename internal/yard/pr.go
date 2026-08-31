@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"os/exec"
-	"sync"
 	"time"
 )
 
@@ -12,15 +11,6 @@ import (
 // A stalled gh process (e.g. hung on an interactive auth prompt) must not be
 // allowed to hang a dashboard refresh indefinitely.
 const prFetchTimeout = 10 * time.Second
-
-// prCacheTTL bounds how often gh is actually invoked. yard-gcm.3 carries its
-// own cache rather than waiting on a shared refresh cadence (that lands
-// later, in a different epic, and can absorb this one).
-const prCacheTTL = 60 * time.Second
-
-// prNow is time.Now, swappable in tests so the TTL can be exercised without a
-// real 60-second sleep.
-var prNow = time.Now
 
 // PR is the pull request state joined onto a lane, from `gh pr list`.
 type PR struct {
@@ -54,42 +44,21 @@ type rawCheckEntry struct {
 	State      string `json:"state"`
 }
 
-var prCacheMu sync.Mutex
-var prCache = map[string]prCacheEntry{}
-
-type prCacheEntry struct {
-	prs map[string]PR
-	at  time.Time
-}
-
 // LoadPullRequests returns the PRs for the repository at dir, keyed by
 // headRefName. Any failure — gh missing, unauthenticated, no remote,
 // non-zero exit, timeout, or malformed output — degrades to an empty,
 // non-nil map. It never returns an error and never panics: PR state is
-// decoration, not something a refresh may block or fail over.
+// decoration, not something a refresh may block or fail over. It never writes
+// to stdout or stderr itself, and leaves the child's stderr unconnected so a
+// gh failure stays silent.
 //
-// Results are cached per dir for prCacheTTL; a cache hit does not spawn gh.
+// It carries no cache of its own. It used to — a private 60s TTL, added
+// because the shared refresh cadence it was waiting on ("that lands later, in
+// a different epic, and can absorb this one") did not exist yet. It does now:
+// LoadPullRequests is called once per repo from the slow-tick snapshot load
+// and the result rides Snapshot.PRs, so beads, git state and PR state all
+// share one cadence. Absorbed 2026-08-28.
 func LoadPullRequests(dir string) map[string]PR {
-	prCacheMu.Lock()
-	if entry, ok := prCache[dir]; ok && prNow().Sub(entry.at) < prCacheTTL {
-		prCacheMu.Unlock()
-		return entry.prs
-	}
-	prCacheMu.Unlock()
-
-	prs := fetchPullRequests(dir)
-
-	prCacheMu.Lock()
-	prCache[dir] = prCacheEntry{prs: prs, at: prNow()}
-	prCacheMu.Unlock()
-
-	return prs
-}
-
-// fetchPullRequests runs gh pr list and parses its output, degrading to an
-// empty map on any failure. It never writes to stdout or stderr itself, and
-// leaves the child's stderr unconnected so a gh failure stays silent.
-func fetchPullRequests(dir string) map[string]PR {
 	ctx, cancel := context.WithTimeout(context.Background(), prFetchTimeout)
 	defer cancel()
 

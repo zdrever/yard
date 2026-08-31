@@ -12,8 +12,7 @@ import (
 // transcriptChunkSize is how many bytes LoadContextTokens reads per backward
 // step when scanning a session transcript for its last usage record. A
 // package-level var (not a const) so a test can shrink it to force the
-// multi-chunk backward-scan path without a multi-megabyte fixture, the same
-// pattern pr.go uses for prNow.
+// multi-chunk backward-scan path without a multi-megabyte fixture.
 var transcriptChunkSize = 64 * 1024
 
 // transcriptMaxScanBytes bounds how much of a transcript LoadContextTokens
@@ -230,4 +229,30 @@ func parseQualifyingLine(line []byte) (int, bool) {
 		return 0, false
 	}
 	return total, true
+}
+
+// contextMap scans each session's transcript and returns occupancy keyed by
+// session id. A session with no derivable figure is simply absent — a map
+// lookup miss yields the same nil LoadContextTokens would have returned, so
+// the absence needs no separate encoding.
+func contextMap(sessions []Session) map[string]*int {
+	out := make(map[string]*int, len(sessions))
+	for _, s := range sessions {
+		if tokens := LoadContextTokens(s.CWD, s.SessionID); tokens != nil {
+			out[s.SessionID] = tokens
+		}
+	}
+	return out
+}
+
+// scanContextTokens fills ContextTokens on sessions in place, from a fresh
+// scan. The one-shot paths use it: they have no slow tick to ride, and
+// `yard --json` documents sessions[].contextTokens, so the scan still has to
+// happen — it just happens after the sessions are enumerated rather than
+// inside the enumeration.
+func scanContextTokens(sessions []Session) {
+	tokens := contextMap(sessions)
+	for i := range sessions {
+		sessions[i].ContextTokens = tokens[sessions[i].SessionID]
+	}
 }

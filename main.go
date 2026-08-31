@@ -19,10 +19,17 @@ import (
 
 func main() {
 	var (
-		asJSON       = flag.Bool("json", false, "print the joined view as JSON and exit")
-		plain        = flag.Bool("plain", false, "print a one-shot table instead of starting the TUI")
-		closed       = flag.Bool("closed", false, "include closed beads")
-		allRepos     = flag.Bool("all-repos", false, "show every repo discovered from live session cwds, grouped, instead of just this one")
+		asJSON   = flag.Bool("json", false, "print the joined view as JSON and exit")
+		plain    = flag.Bool("plain", false, "print a one-shot table instead of starting the TUI")
+		closed   = flag.Bool("closed", false, "include closed beads")
+		allRepos = flag.Bool("all-repos", false, "show every repo discovered from live session cwds, grouped, instead of just this one")
+		// prState is the single place this flag's spelling lives — its help
+		// string is the only other place naming it. --json stays fast and
+		// offline by default (no GitHub round trip); this opts a --json (or
+		// --json --all-repos) run into fetching PR state. --plain never
+		// fetches it, flag or not: --plain has no PR column, so paying there
+		// is pure waste.
+		prState      = flag.Bool("pr-state", false, "fetch PR state from gh on the --json path (has no effect on --plain)")
 		dir          = flag.String("C", "", "run as if yard was started in this directory")
 		interval     = flag.Duration("interval", ui.DefaultInterval, "how often the TUI re-reads sessions and worktrees")
 		slowInterval = flag.Duration("slow-interval", ui.DefaultSlowInterval, "how often the TUI re-reads beads")
@@ -48,10 +55,14 @@ func main() {
 	// The one-shot modes build once and exit; the TUI owns its own refresh.
 	if *asJSON || *plain {
 		if *allRepos {
-			runAllRepos(cwd, *closed, *asJSON)
+			runAllRepos(cwd, *closed, *asJSON, *prState)
 			return
 		}
-		y, err := yard.Build(cwd, *closed)
+		var opts []yard.BuildOption
+		if wantPullRequests(*asJSON, *prState) {
+			opts = append(opts, yard.WithPullRequests())
+		}
+		y, err := yard.Build(cwd, *closed, opts...)
 		if err != nil {
 			fail(err)
 		}
@@ -154,8 +165,15 @@ func printPlain(w io.Writer, y *yard.Yard) {
 // while whatever joined still reaches stdout, and the process exits non-zero
 // afterward so a script piping the output can tell a degraded run from a
 // clean one.
-func runAllRepos(dir string, closed, asJSON bool) {
-	multi, err := yard.BuildAll(dir, closed)
+//
+// prState only takes effect when asJSON: --plain --all-repos never fetches PR
+// state, flag or not, same rule as the single-repo path.
+func runAllRepos(dir string, closed, asJSON, prState bool) {
+	var opts []yard.BuildOption
+	if wantPullRequests(asJSON, prState) {
+		opts = append(opts, yard.WithPullRequests())
+	}
+	multi, err := yard.BuildAll(dir, closed, opts...)
 	if multi == nil {
 		fail(err) // no repo joined at all — same failure shape as Build's
 	}
@@ -185,6 +203,14 @@ func printPlainMulti(w io.Writer, m *yard.Multi) {
 		}
 		printPlain(w, y)
 	}
+}
+
+// wantPullRequests decides whether a one-shot run should opt into fetching PR
+// state. --plain never does, flag or not — it has no PR column, so paying
+// there is pure waste — which is why asJSON gates it rather than prState
+// alone deciding.
+func wantPullRequests(asJSON, prState bool) bool {
+	return asJSON && prState
 }
 
 // terminalCommand resolves what the Conductor tab runs. The default is the

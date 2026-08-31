@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -344,6 +345,10 @@ func TestJoinAttachesPRByHeadRefName(t *testing.T) {
 // BuildFrom still succeeds while Build still fails, so a fast tick does not
 // pay for a subprocess over the whole beads database.
 func TestBuildFromDoesNotShellOutToTracker(t *testing.T) {
+	// Build's transcript scan and LoadSessions' attention prune both read
+	// under $HOME; neither may touch the real ~/.claude from a test.
+	t.Setenv("HOME", t.TempDir())
+
 	repo := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
@@ -392,4 +397,220 @@ func branches(lanes []Lane) []string {
 		out[i] = l.Branch
 	}
 	return out
+}
+
+// PR state now rides the snapshot the slow tick loaded, so the fast-tick join
+// must read it rather than fetch it. The fake gh writes a marker file: the
+// join is proved gh-free by that marker never appearing, not merely by the
+// field being wired.
+func TestJoinReadsPRsFromSnapshotWithoutSpawningGH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake-gh scripts are POSIX shell")
+	}
+	marker := filepath.Join(t.TempDir(), "spawned")
+	t.Setenv("GH_MARKER_FILE", marker)
+	ghDir := writeFakeGH(t, `echo x > "$GH_MARKER_FILE"; echo '[]'`)
+	t.Setenv("PATH", ghDir)
+
+	worktrees := []Worktree{
+		{Path: "/repo", Branch: "main"},
+		{Path: "/repo.feat-a", Branch: "feat/a"},
+	}
+	snap := &Snapshot{PRs: map[string]PR{"feat/a": {Number: 42, State: "OPEN"}}}
+
+	y := join("/repo", worktrees, nil, snap)
+	if pr := laneNamed(t, y, "feat/a").PR; pr == nil || pr.Number != 42 {
+		t.Errorf("feat/a should carry the snapshot's PR 42, got %+v", pr)
+	}
+	if pr := laneNamed(t, y, "main").PR; pr != nil {
+		t.Errorf("main has no PR in the snapshot, got %+v", pr)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("join must not spawn gh; marker stat err = %v", err)
+	}
+
+	// Nothing to read from is not an error: it attaches no PRs, the same way
+	// a nil snapshot joins no beads.
+	for name, empty := range map[string]*Snapshot{
+		"nil snapshot":            nil,
+		"snapshot without PRs":    {},
+		"snapshot with empty PRs": {PRs: map[string]PR{}},
+	} {
+		y := join("/repo", worktrees, nil, empty)
+		for _, l := range y.Lanes {
+			if l.PR != nil {
+				t.Errorf("%s: lane %q should carry no PR, got %+v", name, l.Branch, l.PR)
+			}
+		}
+	}
+}
+
+// The other half of the move: the fetch did not simply vanish, it happens on
+// the slow tick now, so a snapshot load carries the PR set the join reads —
+// when the caller asks for it. withPRs true is what LoadSnapshot (the TUI's
+// slow tick) always passes.
+func TestLoadSnapshotFetchesPRs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tool scripts are POSIX shell")
+	}
+	const canned = `[{"number": 7, "state": "OPEN", "headRefName": "feat/x", "statusCheckRollup": []}]`
+	stubTools(t, map[string]string{
+		"bd": "echo '[]'",
+		"gh": `echo '` + canned + `'`,
+	})
+
+	snap, err := loadSnapshot(t.TempDir(), false, nil, true)
+	if err != nil {
+		t.Fatalf("loadSnapshot: %v", err)
+	}
+	pr, ok := snap.PRs["feat/x"]
+	if !ok || pr.Number != 7 {
+		t.Errorf("snapshot should carry feat/x -> PR 7, got %+v", snap.PRs)
+	}
+}
+
+// The opt-in half of the same move: with withPRs false — what every one-shot
+// Build/BuildAll call passes by default — loadSnapshot must not spawn `gh` at
+// all, marker-file style so the guard holds even against a repo with a real
+// remote gh would happily talk to.
+func TestLoadSnapshotWithoutPRsDoesNotSpawnGH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tool scripts are POSIX shell")
+	}
+	marker := filepath.Join(t.TempDir(), "gh-was-invoked")
+	stubTools(t, map[string]string{
+		"bd": "echo '[]'",
+		"gh": "touch " + marker + "\necho '[]'",
+	})
+
+	snap, err := loadSnapshot(t.TempDir(), false, nil, false)
+	if err != nil {
+		t.Fatalf("loadSnapshot: %v", err)
+	}
+	if len(snap.PRs) != 0 {
+		t.Errorf("withPRs=false should carry no PRs, got %+v", snap.PRs)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("loadSnapshot must not spawn gh when withPRs is false; marker stat err = %v", err)
+	}
+}
+
+// agents/yard.md documents sessions[].contextTokens, and --plain/--json have
+// no slow tick to ride, so Build scans transcripts inline. This is the
+// contract that stops the move onto the slow tick from silently emptying the
+// one-shot output.
+func TestBuildPopulatesContextTokens(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tool scripts are POSIX shell")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	repoDir := t.TempDir()
+	initGitRepo(t, repoDir)
+	root, err := RepoRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSessionCWD(t, "s-json", root)
+	writeTranscript(t, transcriptPath(home, root, "s-json"), []string{
+		userLine(),
+		assistantLine(false, 10, 20, 30),
+	})
+	stubTools(t, map[string]string{"bd": "echo '[]'", "gh": "echo '[]'"})
+
+	y, err := Build(root, false)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	var found *Session
+	for i := range y.Lanes {
+		for j := range y.Lanes[i].Sessions {
+			if y.Lanes[i].Sessions[j].SessionID == "s-json" {
+				found = &y.Lanes[i].Sessions[j]
+			}
+		}
+	}
+	if found == nil {
+		t.Fatalf("s-json should have joined a lane, got %+v", y.Lanes)
+	}
+	if found.ContextTokens == nil {
+		t.Fatal("Build must still carry contextTokens, got nil")
+	}
+	if want := 60; *found.ContextTokens != want {
+		t.Errorf("contextTokens = %d, want %d", *found.ContextTokens, want)
+	}
+}
+
+// The real regression guard: Build must not spawn gh at all by default, even
+// against a repo with a working remote gh would happily talk to. A marker
+// file, not a timing measurement — this holds regardless of network speed.
+func TestBuildDoesNotSpawnGHByDefault(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tool scripts are POSIX shell")
+	}
+	t.Setenv("HOME", t.TempDir())
+
+	repoDir := t.TempDir()
+	initGitRepo(t, repoDir)
+	root, err := RepoRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	marker := filepath.Join(t.TempDir(), "gh-was-invoked")
+	stubTools(t, map[string]string{
+		"bd": "echo '[]'",
+		"gh": "touch " + marker + "\necho '[]'",
+	})
+
+	if _, err := Build(root, false); err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("Build must not spawn gh by default; marker stat err = %v", err)
+	}
+}
+
+// The opt-in half: WithPullRequests makes Build spawn gh, and the PR it
+// returns reaches Yard.Lanes[].PR.
+func TestBuildWithPullRequestsSpawnsGH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake tool scripts are POSIX shell")
+	}
+	t.Setenv("HOME", t.TempDir())
+
+	repoDir := t.TempDir()
+	initGitRepo(t, repoDir)
+	root, err := RepoRoot(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := currentBranch(t, repoDir)
+
+	canned := `[{"number": 9, "state": "OPEN", "headRefName": "` + branch + `", "statusCheckRollup": []}]`
+	stubTools(t, map[string]string{
+		"bd": "echo '[]'",
+		"gh": "echo '" + canned + "'",
+	})
+
+	y, err := Build(root, false, WithPullRequests())
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	lane := laneNamed(t, y, branch)
+	if lane.PR == nil || lane.PR.Number != 9 {
+		t.Errorf("lane %q PR = %+v, want number 9", branch, lane.PR)
+	}
+}
+
+func laneNamed(t *testing.T, y *Yard, branch string) *Lane {
+	t.Helper()
+	for i := range y.Lanes {
+		if y.Lanes[i].Branch == branch {
+			return &y.Lanes[i]
+		}
+	}
+	t.Fatalf("no lane %q in %v", branch, branches(y.Lanes))
+	return nil
 }

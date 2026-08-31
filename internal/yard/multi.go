@@ -28,6 +28,11 @@ type MultiSnapshot struct {
 	// root, so a MultiSnapshot built without it — zero value, or an older
 	// caller that never set it — behaves as "nothing failed".
 	Failed map[string]bool `json:"failed,omitempty"`
+	// Context is the per-session context-window occupancy gathered on this
+	// slow tick, keyed by session id. LoadSessions takes it rather than
+	// scanning for it, so the bounded-but-expensive transcript tail read is
+	// paid once per slow tick instead of once per fast tick per session.
+	Context map[string]*int `json:"context,omitempty"`
 }
 
 // For returns the snapshot for a repo root, or nil. Nil-receiver safe so a
@@ -39,6 +44,16 @@ func (ms *MultiSnapshot) For(root string) *Snapshot {
 		return nil
 	}
 	return ms.Repos[root]
+}
+
+// ContextTokens returns the occupancy figures this snapshot gathered, or nil.
+// Nil-receiver safe for the same reason For is: a caller mid-first-paint has
+// no snapshot yet, and a nil map simply yields no figures.
+func (ms *MultiSnapshot) ContextTokens() map[string]*int {
+	if ms == nil {
+		return nil
+	}
+	return ms.Context
 }
 
 // prefixRepoErr labels a per-repo error with the repo's directory name, but
@@ -58,10 +73,18 @@ func prefixRepoErr(root string, multi bool, err error) error {
 // for "git could not be read", when git was never asked. It costs nothing
 // extra: this is the one sweep per repo decision 12 allows, the very sweep
 // loadSnapshot would have run itself had `bd` answered.
-func gitOnlySnapshot(root string, worktrees []Worktree) *Snapshot {
+// PR state gets the same treatment for the same reason when withPRs is set:
+// the join now reads PRs off the snapshot, so a repo with no `bd` database
+// would otherwise silently lose its PR column — state GitHub can still answer
+// for. withPRs mirrors loadSnapshot's gate: false keeps the one-shot paths
+// from spawning `gh` even on a degraded repo.
+func gitOnlySnapshot(root string, worktrees []Worktree, withPRs bool) *Snapshot {
 	snap := &Snapshot{}
 	if worktrees != nil {
 		snap.Git = LoadGitStates(root, worktrees)
+	}
+	if withPRs {
+		snap.PRs = LoadPullRequests(root)
 	}
 	return snap
 }
@@ -143,11 +166,18 @@ func DiscoverRepos(dir string, sessions []Session) ([]string, error) {
 // (no git state, no beads, nothing to join against), while a loadSnapshot
 // failure still joins the repo, just with no beads. Both kinds of failure are
 // collected and returned alongside whatever did join.
-func BuildAll(dir string, includeClosed bool) (*Multi, error) {
-	sessions, err := LoadSessions()
+//
+// PR state is opt-in (WithPullRequests), same as Build: by default no repo's
+// loop iteration spawns `gh`.
+func BuildAll(dir string, includeClosed bool, opts ...BuildOption) (*Multi, error) {
+	cfg := resolveBuildConfig(opts)
+	sessions, err := LoadSessions(nil)
 	if err != nil {
 		return nil, err
 	}
+	// One-shot: no slow tick to ride, and --json documents
+	// sessions[].contextTokens, so the scan happens here instead.
+	scanContextTokens(sessions)
 	roots, err := DiscoverRepos(dir, sessions)
 	if err != nil {
 		return nil, err
@@ -164,14 +194,14 @@ func BuildAll(dir string, includeClosed bool) (*Multi, error) {
 			errs = append(errs, prefixRepoErr(root, multi, err))
 			continue
 		}
-		snap, err := loadSnapshot(root, includeClosed, worktrees)
+		snap, err := loadSnapshot(root, includeClosed, worktrees, cfg.withPRs)
 		if err != nil {
 			errs = append(errs, prefixRepoErr(root, multi, err))
 			// Join anyway so a `bd`-less repo still shows its lanes, with
 			// zero beads but its git state intact — under --all-repos that
 			// is the ordinary case, and ahead/behind/dirty is most of the
 			// reason to look at another repo's lanes at all.
-			snap = gitOnlySnapshot(root, worktrees)
+			snap = gitOnlySnapshot(root, worktrees, cfg.withPRs)
 		}
 		yards = append(yards, join(root, worktrees, sessions, snap))
 	}
@@ -183,31 +213,45 @@ func BuildAll(dir string, includeClosed bool) (*Multi, error) {
 }
 
 // LoadMultiSnapshot gathers the slow-tick sources. allRepos false means the
-// startup repo only, which is what the single-repo TUI uses — and in that
-// branch it must NOT call LoadSessions: the single-repo slow tick has never
-// paid for a registry read (and the pruneAttention it triggers), and this
-// path must not add one just because it now lives beside the multi-repo code.
+// startup repo only, which is what the single-repo TUI uses.
+//
+// This feeds the TUI, so every repo's snapshot always fetches PR state
+// (loadSnapshot's withPRs is always true here) — the TUI pays that cost once
+// per slow tick regardless of repo count, unlike the opt-in one-shot paths.
+//
+// Both branches call LoadSessions. That was once forbidden here — the
+// single-repo slow tick had never paid for a registry read (and the
+// pruneAttention it triggers), and the multi-repo code was not to add one.
+// Reversed 2026-08-28 by user decision: the slow tick now pays for that read
+// because the transcript scan rides it. The original objection priced in a
+// per-fast-tick 8MB-bounded scan that no longer lives in LoadSessions at all,
+// so the trade it was weighing no longer exists.
 func LoadMultiSnapshot(dir string, includeClosed, allRepos bool) (*MultiSnapshot, error) {
+	sessions, err := LoadSessions(nil)
+	if err != nil {
+		return nil, err
+	}
+
 	var roots []string
 	if allRepos {
-		sessions, err := LoadSessions()
-		if err != nil {
-			return nil, err
-		}
 		roots, err = DiscoverRepos(dir, sessions)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		root, err := RepoRoot(dir)
-		if err != nil {
-			return nil, err
+		root, rerr := RepoRoot(dir)
+		if rerr != nil {
+			return nil, rerr
 		}
 		roots = []string{root}
 	}
 	multi := len(roots) > 1
 
-	ms := &MultiSnapshot{Roots: roots, Repos: make(map[string]*Snapshot, len(roots))}
+	ms := &MultiSnapshot{
+		Roots:   roots,
+		Repos:   make(map[string]*Snapshot, len(roots)),
+		Context: contextMap(sessions),
+	}
 	var errs []error
 	for _, root := range roots {
 		// A LoadWorktrees failure here means no git state, per decision 6 —
@@ -217,14 +261,14 @@ func LoadMultiSnapshot(dir string, includeClosed, allRepos bool) (*MultiSnapshot
 		if err != nil {
 			worktrees = nil
 		}
-		snap, err := loadSnapshot(root, includeClosed, worktrees)
+		snap, err := loadSnapshot(root, includeClosed, worktrees, true)
 		if err != nil {
 			errs = append(errs, prefixRepoErr(root, multi, err))
 			// The repo still gets an entry, carrying git state and no beads:
 			// dropping it entirely would leave every lane's GIT cell blank,
 			// which decision 6 reserves for a git failure. The error is still
 			// collected, so the footer says the tracker read failed.
-			snap = gitOnlySnapshot(root, worktrees)
+			snap = gitOnlySnapshot(root, worktrees, true)
 			// Record which root failed, so a consumer's recovery loop can
 			// restore beads only for this repo instead of every repo whose
 			// fresh read happens to be empty.
@@ -258,8 +302,10 @@ func BuildAllFrom(dir string, snap *MultiSnapshot) (*Multi, error) {
 	multi := len(roots) > 1
 
 	// Sessions load once, up front — same reasoning as BuildAll: the registry
-	// is global and join scopes sessions to a repo on its own.
-	sessions, err := LoadSessions()
+	// is global and join scopes sessions to a repo on its own. Occupancy comes
+	// off the snapshot rather than being scanned here; snap may be nil on the
+	// first paint, which is why the accessor is nil-receiver safe.
+	sessions, err := LoadSessions(snap.ContextTokens())
 	if err != nil {
 		return nil, err
 	}

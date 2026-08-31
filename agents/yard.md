@@ -39,6 +39,12 @@ It exits non-zero when a repo fails to load and still prints the repos that
 did, naming the failures on stderr, so read the JSON on a non-zero exit rather
 than discarding a view that is merely incomplete.
 
+`yard --json` never spawns `gh` by default — `lanes[].pr` is simply absent.
+Pass `--pr-state` (e.g. `yard --json --pr-state`, or with `--all-repos`) when
+you specifically need PR state; it costs a GitHub round trip, so skip it on an
+ordinary poll. `--plain` never fetches PR state, with or without the flag —
+it has no PR column to show it in.
+
 `lanes[].sessions[].status` is `idle`, `busy`, or `shell`. That distinguishes
 running from not-running but **cannot** tell you a session is stuck on a
 permission prompt. `sessions[].attention` is the field that means "a human is

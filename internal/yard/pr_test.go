@@ -6,7 +6,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestParsePRListJoinsByHeadRefName(t *testing.T) {
@@ -295,54 +294,4 @@ func TestLoadPullRequestsInvokesGHWithLimit500(t *testing.T) {
 	if !strings.Contains(args, "--limit 500") {
 		t.Errorf("gh invoked without --limit 500, got args: %q", args)
 	}
-}
-
-func TestLoadPullRequestsCachesWithinTTL(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake-gh scripts are POSIX shell")
-	}
-	counter := filepath.Join(t.TempDir(), "counter")
-	t.Setenv("GH_COUNTER_FILE", counter)
-	ghDir := writeFakeGH(t, `echo x >> "$GH_COUNTER_FILE"; echo '[]'`)
-	t.Setenv("PATH", ghDir)
-
-	dir := t.TempDir() // distinct dir so this test's cache entry can't collide with another's
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	prNow = func() time.Time { return base }
-	defer func() { prNow = time.Now }()
-
-	LoadPullRequests(dir)
-	prNow = func() time.Time { return base.Add(1 * time.Second) } // well under the 60s TTL
-	LoadPullRequests(dir)
-
-	count := countLines(t, counter)
-	if count != 1 {
-		t.Fatalf("gh invoked %d times within TTL, want 1", count)
-	}
-
-	prNow = func() time.Time { return base.Add(61 * time.Second) } // past the 60s TTL
-	LoadPullRequests(dir)
-
-	count = countLines(t, counter)
-	if count != 2 {
-		t.Fatalf("gh invoked %d times after TTL expiry, want 2", count)
-	}
-}
-
-func countLines(t *testing.T, path string) int {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return 0
-		}
-		t.Fatalf("read counter file: %v", err)
-	}
-	n := 0
-	for _, b := range data {
-		if b == '\n' {
-			n++
-		}
-	}
-	return n
 }

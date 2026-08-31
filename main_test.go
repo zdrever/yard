@@ -165,6 +165,31 @@ func TestPrintPlainAlignsSessionColumnEastAsianWidth(t *testing.T) {
 	column(t, lines[5], "-")
 }
 
+// TestWantPullRequestsPlainNeverFetches pins the rule the opt-in flag must
+// never break: --plain has no PR column, so it must never spawn gh, flag or
+// not. --json only fetches when the flag is set too. Deliberately exercised
+// through the boolean decision function rather than the flag's own spelling,
+// so a rename of the flag cannot silently stop covering this contract.
+func TestWantPullRequestsPlainNeverFetches(t *testing.T) {
+	cases := []struct {
+		name           string
+		asJSON, prFlag bool
+		want           bool
+	}{
+		{"json with flag", true, true, true},
+		{"json without flag", true, false, false},
+		{"plain with flag", false, true, false},
+		{"plain without flag", false, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := wantPullRequests(c.asJSON, c.prFlag); got != c.want {
+				t.Errorf("wantPullRequests(asJSON=%v, prFlag=%v) = %v, want %v", c.asJSON, c.prFlag, got, c.want)
+			}
+		})
+	}
+}
+
 // TestPrintPlainShowsOrphanRows pins yard-zgg's shape: an orphan session gets
 // its own row in --plain, column-for-column with a real lane's (both go
 // through plainLaneRow), rather than being visible only as a count in the
