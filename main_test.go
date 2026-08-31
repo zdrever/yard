@@ -165,6 +165,50 @@ func TestPrintPlainAlignsSessionColumnEastAsianWidth(t *testing.T) {
 	column(t, lines[5], "-")
 }
 
+// TestPrintPlainShowsOrphanRows pins yard-zgg's shape: an orphan session gets
+// its own row in --plain, column-for-column with a real lane's (both go
+// through plainLaneRow), rather than being visible only as a count in the
+// trailing summary clause. STATUS comes from ui.OrphanStatus — the TUI's own
+// attention-first collapse, exported so this table and the TUI's pseudo-lane
+// row derive the same word rather than restating it — and BRANCH/GIT/CARS
+// keep the TUI's own placeholders so an orphan reads as visibly not a lane.
+func TestPrintPlainShowsOrphanRows(t *testing.T) {
+	y := testYard()
+	y.Orphans = []yard.Session{
+		{Name: "yard-0c", Status: "busy"},
+		{Name: "yard-attn", Status: "idle", Attention: &yard.Attention{Message: "needs a human"}},
+	}
+
+	var buf bytes.Buffer
+	printPlain(&buf, y)
+	out := buf.String()
+	lines := strings.Split(out, "\n")
+
+	// lines[0..1] are the heading and blank line, [2] the header, [3..5] the
+	// three testYard lanes, then one row per orphan in y.Orphans' own order —
+	// the join already sorted it attention-first, so this test does not.
+	column(t, lines[6], "yard-0c")
+	column(t, lines[7], "yard-attn")
+
+	if !strings.HasPrefix(lines[6], "busy") {
+		t.Fatalf("orphan row STATUS = %q, want to start with %q", lines[6], "busy")
+	}
+	if !strings.HasPrefix(lines[7], "attention") {
+		t.Fatalf("orphan row STATUS = %q, want to start with %q (attention-first collapse)", lines[7], "attention")
+	}
+	for _, l := range []string{lines[6], lines[7]} {
+		if !strings.Contains(l, "—") {
+			t.Fatalf("orphan row missing the TUI's BRANCH placeholder (em dash): %q", l)
+		}
+	}
+
+	// Additive, not a replacement: the pre-existing trailing count clause
+	// still appears alongside the new per-orphan rows.
+	if !strings.Contains(out, "2 sessions outside any worktree") {
+		t.Fatalf("output dropped the trailing orphan-count clause:\n%s", out)
+	}
+}
+
 // Decision 8's "meaning must survive with colour off", pinned at the one
 // place it can regress. --plain is what a pipe, a script, and the
 // orchestrator agent read: a status carried by a colour or an icon rather

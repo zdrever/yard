@@ -130,6 +130,16 @@ func printPlain(w io.Writer, y *yard.Yard) {
 		fmt.Fprintln(w, plainLaneRow(l.Status(), l.Branch, ui.GitCell(l.Git), session, beads))
 	}
 
+	// One row per orphan, column-for-column the TUI's own pseudo-lane row
+	// (views.go's lanesView, r.orphan branch): BRANCH/GIT/CARS keep the TUI's
+	// exact placeholders so an orphan reads as visibly not a lane, and STATUS
+	// comes from the same attention-first derivation via the exported
+	// ui.OrphanStatus rather than restating it here. y.Orphans arrives already
+	// sorted attention-first by the join, so this loop does not re-sort.
+	for _, s := range y.Orphans {
+		fmt.Fprintln(w, plainLaneRow(ui.OrphanStatus(s), "—", ui.GitCell(nil), s.Name, "–"))
+	}
+
 	fmt.Fprintf(w, "\n%d untagged open cars", len(y.Untagged))
 	if len(y.Orphans) > 0 {
 		fmt.Fprintf(w, ", %d sessions outside any worktree", len(y.Orphans))

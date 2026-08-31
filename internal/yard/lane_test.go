@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -238,6 +239,74 @@ func TestSortLanesPutsUrgentFirst(t *testing.T) {
 			t.Fatalf("order = %v, want %v", branches(lanes), want)
 		}
 	}
+}
+
+func TestSortOrphansPutsAttentionFirst(t *testing.T) {
+	sessions := []Session{
+		{Name: "quiet", Status: "idle", StatusUpdatedAt: 400},
+		{Name: "idle-one", Status: "idle", StatusUpdatedAt: 300},
+		{Name: "needy", Status: "idle", StatusUpdatedAt: 100, Attention: &Attention{Message: "needs you"}},
+		{Name: "working", Status: "busy", StatusUpdatedAt: 200},
+	}
+	sortOrphans(sessions)
+	want := []string{"needy", "working", "quiet", "idle-one"}
+	for i, w := range want {
+		if sessions[i].Name != w {
+			t.Fatalf("order = %v, want %v", sessionNames(sessions), want)
+		}
+	}
+}
+
+// Equal-ranked, equal-StatusUpdatedAt orphans must land in a deterministic
+// order — Name ascending — regardless of input order, or the block would
+// visibly reshuffle between ticks even though nothing about the sessions
+// changed. LoadSessions' own sort is not stable, so sortOrphans cannot lean
+// on input order to break this tie.
+func TestSortOrphansTiebreakIsDeterministic(t *testing.T) {
+	build := func(order []string) []Session {
+		sessions := make([]Session, len(order))
+		for i, name := range order {
+			sessions[i] = Session{Name: name, Status: "idle", StatusUpdatedAt: 100}
+		}
+		return sessions
+	}
+	want := []string{"alpha", "bravo", "charlie"}
+
+	a := build([]string{"charlie", "alpha", "bravo"})
+	sortOrphans(a)
+	if got := sessionNames(a); !reflect.DeepEqual(got, want) {
+		t.Fatalf("order = %v, want %v", got, want)
+	}
+
+	b := build([]string{"bravo", "charlie", "alpha"})
+	sortOrphans(b)
+	if got := sessionNames(b); !reflect.DeepEqual(got, want) {
+		t.Fatalf("order = %v, want %v", got, want)
+	}
+}
+
+func TestJoinSortsOrphansByAttention(t *testing.T) {
+	// No worktree contains these sessions' cwd, so both land as orphans.
+	worktrees := []Worktree{{Path: "/repo.feat-a", Branch: "feat/a"}}
+	sessions := []Session{
+		{PID: 1, Name: "quiet", CWD: "/repo", Status: "idle"},
+		{PID: 2, Name: "needy", CWD: "/repo", Status: "idle", Attention: &Attention{Message: "needs you"}},
+	}
+	y := joinWith("/repo", worktrees, sessions, nil, nil)
+	if len(y.Orphans) != 2 {
+		t.Fatalf("orphans = %v, want 2", y.Orphans)
+	}
+	if y.Orphans[0].Name != "needy" {
+		t.Errorf("orphans[0] = %q, want needy first", y.Orphans[0].Name)
+	}
+}
+
+func sessionNames(sessions []Session) []string {
+	names := make([]string, len(sessions))
+	for i, s := range sessions {
+		names[i] = s.Name
+	}
+	return names
 }
 
 func TestJoinAttachesPRByHeadRefName(t *testing.T) {

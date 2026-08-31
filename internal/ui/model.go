@@ -370,6 +370,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.filtering = false
 			m.filter.Blur()
 			m.filter.SetValue("")
+			// The value is cleared above, so visibleBeads() never dims a row
+			// and firstVisibleCursor would always land on 0 anyway — say so
+			// directly instead of paying for a sort+filter+tree pass whose
+			// answer is already known.
 			m.beadCur = 0
 			return m, nil
 		case "enter":
@@ -379,7 +383,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		var cmd tea.Cmd
 		m.filter, cmd = m.filter.Update(msg)
-		m.beadCur = 0
+		m.beadCur = firstVisibleCursor(m.visibleBeads())
 		return m, cmd
 	}
 
@@ -785,6 +789,21 @@ func matchCount(rows []beadRow) int {
 	return n
 }
 
+// firstVisibleCursor is where the bead cursor belongs whenever the filter
+// changes: the first row that is an actual match, not an ancestor kept only
+// for context. Outside a filter no row is dimmed, so this is just 0 — the
+// same index a bare reset used before this existed. Safe on an empty slice
+// (a filter matching nothing): the loop never finds a non-dimmed row and
+// falls through to 0, same as an unclamped cursor into an empty list.
+func firstVisibleCursor(rows []beadRow) int {
+	for i, r := range rows {
+		if !r.Dimmed {
+			return i
+		}
+	}
+	return 0
+}
+
 type beadRow struct {
 	yard.Bead
 	Lane string
@@ -797,6 +816,16 @@ type beadRow struct {
 	// treeRows. The cursor indexes the same slice the tree produces, so tree
 	// order and cursor order stay identical without any extra state.
 	Depth int
+
+	// InferredAncestor is the id treeRows read out of this row's own dotted
+	// id (yard-tst.9 -> yard-tst) when the row has no real Parent and that
+	// ancestor has no row of its own in the CURRENT row set — closed and
+	// excluded by LoadBeads, or simply not matching an active filter; both
+	// come down to the same fact, "nothing to nest under here". Left empty
+	// whenever a connector already shows the relationship (a real edge, or an
+	// inferred one whose ancestor row does exist): it exists only for the
+	// render layer to say where an otherwise-floating row came from.
+	InferredAncestor string
 
 	// Dimmed marks a row kept only because it is a filter match's ancestor,
 	// not a match itself. Rendered muted so the hit still stands out.

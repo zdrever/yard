@@ -213,7 +213,7 @@ func (m Model) lanesList(width int, wide bool) string {
 		if r.orphan >= 0 {
 			s := y.Orphans[r.orphan]
 
-			status := orphanStatus(s)
+			status := OrphanStatus(s)
 			statusCell := statusStyle(status).Render(Cell(status, LaneStatusW))
 
 			branch := styFaint.Render(Cell("—", branchW))
@@ -364,10 +364,14 @@ func GitCell(g *yard.GitState) string {
 	return s
 }
 
-// orphanStatus mirrors Lane.Status()'s attention-first collapse for a single
+// OrphanStatus mirrors Lane.Status()'s attention-first collapse for a single
 // orphan session, so its pseudo-lane row can carry a status and an attention
 // marker exactly as a real train's does.
-func orphanStatus(s yard.Session) string {
+//
+// Exported so main.go's --plain table can derive the same STATUS cell rather
+// than restating the attention-first collapse — the same reasoning as
+// GitCell's own export comment above.
+func OrphanStatus(s yard.Session) string {
 	if s.Attention != nil {
 		return "attention"
 	}
@@ -604,6 +608,48 @@ func (m Model) beadsView() string {
 	return b.String()
 }
 
+// treeIndent builds a row's indent, ASCII only — no box-drawing, whose width
+// varies by font. It spends exactly what plain indentation always spent, two
+// columns per level: every level but the last renders as passthrough spacing,
+// and the last becomes the "|-" connector, so a child's edge to its parent is
+// visible without the id cell's 22-column budget growing to fit it.
+func treeIndent(depth int) string {
+	if depth == 0 {
+		return ""
+	}
+	return strings.Repeat("  ", depth-1) + "|-"
+}
+
+// minTitleAfterMarker is how much of the title budget ancestorMarker must
+// leave behind. Below it the marker is dropped whole rather than truncated
+// mid-token: a narrow pane showing "(under ya…" and none of the actual title
+// is worse than showing the title alone with no marker at all.
+const minTitleAfterMarker = 8
+
+// ancestorMarker prefixes a row's title with where it came from when the row
+// has no connector to say so — an inferred-from-dotted-id ancestor (see
+// treeRows / effectiveParent) that has no row of its own in the current view
+// to nest under. Usually that is because the ancestor is closed and excluded
+// from the pool; it can also be a real, open ancestor the active filter
+// simply did not match — either way, "no row exists here to nest under" is
+// exactly what the marker is telling the reader, so both cases are correct.
+//
+// titleW is the truncation budget the caller is about to spend on the marker
+// and the title together. Empty unless InferredAncestor is set and titleW
+// leaves the title itself at least minTitleAfterMarker columns, so an
+// ordinary row's title is untouched and a narrow pane degrades by dropping
+// the marker rather than hiding the title behind it.
+func ancestorMarker(ancestor string, titleW int) string {
+	if ancestor == "" {
+		return ""
+	}
+	marker := "(under " + ancestor + ") "
+	if titleW-len(marker) < minTitleAfterMarker {
+		return ""
+	}
+	return marker
+}
+
 // beadsList renders the bead tree into a given width, so it can serve as
 // either the left pane or the entire tab. wide reports whether a detail pane
 // sits beside this list — it is not a second width threshold, just the one
@@ -673,9 +719,9 @@ func (m Model) beadsList(width int, wide bool) string {
 		// Pad first, style second — a styled string carries ANSI escapes that
 		// pad() would count as visible width. The indent goes in before the
 		// truncation so a deep id loses its tail, not its depth.
-		id := pad(Truncate(strings.Repeat("  ", r.Depth)+r.ID, 22), 22)
+		id := pad(Truncate(treeIndent(r.Depth)+r.ID, 22), 22)
 
-		title := Truncate(r.Title, titleW)
+		title := Truncate(ancestorMarker(r.InferredAncestor, titleW)+r.Title, titleW)
 		switch {
 		case i == m.beadCur:
 			title = stySelected.Render(title)
@@ -734,8 +780,14 @@ func (m Model) beadDetail(r beadRow, width int) string {
 	if r.Assignee != "" {
 		b.WriteString(field("assignee", r.Assignee))
 	}
-	if r.Parent != "" {
+	switch {
+	case r.Parent != "":
 		b.WriteString(field("parent", r.Parent))
+	case r.InferredAncestor != "":
+		// No real edge exists — the list row's "(under X)" marker is the
+		// same fact, and the detail pane must not go quiet about it just
+		// because there is no Parent field to read.
+		b.WriteString(field("parent", r.InferredAncestor+" (inferred from id)"))
 	}
 	if r.Lane != "" {
 		b.WriteString(field("train", r.Lane))
@@ -758,14 +810,17 @@ func (m Model) beadDetail(r beadRow, width int) string {
 		// The budget is rendered rows, not source lines: soft-wrapping a
 		// long line spends more than one row of it, and the truncation hint
 		// must fire once the rows run out, not once the source lines do.
-		limit := m.bodyHeight() - 10
+		// Clamped to at least one row: on short terminals bodyHeight()-10
+		// goes non-positive, which must still truncate rather than disable
+		// the guard and render the whole description.
+		limit := max(1, m.bodyHeight()-10)
 		innerW := max(20, width-4)
 		n := 0
 		truncated := false
 	outer:
 		for _, line := range strings.Split(desc, "\n") {
 			for _, wrapped := range wrapLine(line, innerW) {
-				if limit > 0 && n >= limit {
+				if n >= limit {
 					truncated = true
 					break outer
 				}
@@ -788,7 +843,7 @@ func (m Model) beadDetail(r beadRow, width int) string {
 // requires the session's cwd here.
 func orphanDetailView(s yard.Session) string {
 	var b strings.Builder
-	status := orphanStatus(s)
+	status := OrphanStatus(s)
 	b.WriteString("  " + styTitle.Render(s.Name) + "\n\n")
 	b.WriteString(field("status", statusStyle(status).Render(status)))
 	b.WriteString(field("cwd", shortenPath(s.CWD)))

@@ -275,6 +275,7 @@ func joinWith(root string, worktrees []Worktree, sessions []Session, snap *Snaps
 	}
 
 	sortLanes(y.Lanes)
+	sortOrphans(y.Orphans)
 	sortBeads(y.Untagged)
 	for i := range y.Lanes {
 		sortBeads(y.Lanes[i].Beads)
@@ -311,6 +312,38 @@ func sortLanes(lanes []Lane) {
 			return pi.StatusUpdatedAt > pj.StatusUpdatedAt
 		}
 		return lanes[i].Branch < lanes[j].Branch
+	})
+}
+
+// sortOrphans orders orphan sessions attention-first, mirroring sortLanes'
+// rank precedence — attention, then busy, then shell, then everything else —
+// so a session buried in a long orphan block still surfaces near the top
+// when it needs a human, matching the header's attention badge. Within a
+// rank, most recently updated first; Name breaks a tie deterministically so
+// the block does not reorder between ticks when two sessions share a
+// StatusUpdatedAt (LoadSessions' own sort is not stable).
+func sortOrphans(sessions []Session) {
+	rank := func(s Session) int {
+		switch {
+		case s.Attention != nil:
+			return 0
+		case s.Status == "busy":
+			return 1
+		case s.Status == "shell":
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.SliceStable(sessions, func(i, j int) bool {
+		ri, rj := rank(sessions[i]), rank(sessions[j])
+		if ri != rj {
+			return ri < rj
+		}
+		if sessions[i].StatusUpdatedAt != sessions[j].StatusUpdatedAt {
+			return sessions[i].StatusUpdatedAt > sessions[j].StatusUpdatedAt
+		}
+		return sessions[i].Name < sessions[j].Name
 	})
 }
 

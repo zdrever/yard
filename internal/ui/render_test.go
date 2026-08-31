@@ -577,6 +577,29 @@ func TestDetailViewShowsBlockedBy(t *testing.T) {
 	}
 }
 
+// The list row's "(under yard-tst)" marker names a fact the detail pane must
+// not go quiet about just because there is no real Parent field to read: a
+// detached dotted-id child's detail pane should say the same thing the list
+// row already showed, not omit the parent field entirely.
+func TestDetailViewShowsInferredAncestry(t *testing.T) {
+	y := &yard.Yard{
+		Root: "/repo",
+		Untagged: []yard.Bead{
+			{ID: "yard-tst.9", Title: "Per-lane git sweep spawns two subprocesses", Status: "open"},
+		},
+	}
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	out := m.View()
+
+	if !strings.Contains(out, "yard-tst (inferred from id)") {
+		t.Errorf("detail pane should surface the inferred ancestor\n---\n%s", out)
+	}
+}
+
 // A refresh error must not blank a good snapshot — a transient `bd` failure
 // should degrade to a footer message, not an empty dashboard.
 func TestRefreshErrorKeepsLastSnapshot(t *testing.T) {
@@ -948,12 +971,197 @@ func TestTreeRowsSurvivesAParentCycle(t *testing.T) {
 	}
 }
 
+// The real shape yard-tst.9 has today: a dotted id, no Parent at all (it was
+// deliberately detached at yard-tst's close-out under the deferred-children
+// protocol), and no row for yard-tst in the pool because it is closed and
+// LoadBeads excludes closed beads by default. The tree must still say where
+// it came from instead of letting it read as an unrelated top-level row.
+func TestTreeRowsInfersAncestryFromDottedID(t *testing.T) {
+	got := treeRows([]beadRow{
+		{Bead: yard.Bead{ID: "yard-tst.9", Title: "detached, deliberately"}},
+		{Bead: yard.Bead{ID: "unrelated"}},
+	})
+
+	byID := map[string]beadRow{}
+	for _, r := range got {
+		byID[r.ID] = r
+	}
+	child, ok := byID["yard-tst.9"]
+	if !ok {
+		t.Fatalf("row went missing entirely: %+v", got)
+	}
+	if child.Depth != 0 {
+		t.Errorf("no row exists for yard-tst here, so the child must sit at root, got depth %d", child.Depth)
+	}
+	if child.InferredAncestor != "yard-tst" {
+		t.Errorf("InferredAncestor = %q, want %q", child.InferredAncestor, "yard-tst")
+	}
+	if u := byID["unrelated"]; u.InferredAncestor != "" {
+		t.Errorf("a bare id must never infer an ancestor, got %q", u.InferredAncestor)
+	}
+}
+
+// When the dotted id's implied ancestor DOES have a row in the pool, the
+// child nests under it exactly as a real parent-child edge would — one
+// occurrence of each row, one root, a connector rather than a marker. This is
+// what stops inference from producing a duplicate or a second root once the
+// bead pool happens to contain both halves of a dotted family.
+func TestTreeRowsDottedAncestryComposesWithRealRow(t *testing.T) {
+	got := treeRows([]beadRow{
+		{Bead: yard.Bead{ID: "yard-flv", Title: "the lane parent"}},
+		{Bead: yard.Bead{ID: "yard-flv.1", Title: "a detached child, ancestor present"}},
+	})
+	if len(got) != 2 {
+		t.Fatalf("expected exactly 2 rows, no duplicate, got %d: %+v", len(got), got)
+	}
+
+	byID := map[string]beadRow{}
+	roots := 0
+	for _, r := range got {
+		byID[r.ID] = r
+		if r.Depth == 0 {
+			roots++
+		}
+	}
+	if roots != 1 {
+		t.Errorf("composing with a present ancestor must yield exactly one root, got %d", roots)
+	}
+	child, ok := byID["yard-flv.1"]
+	if !ok {
+		t.Fatalf("child row missing: %+v", got)
+	}
+	if child.Depth != 1 {
+		t.Errorf("child should nest one level under the present ancestor, got depth %d", child.Depth)
+	}
+	if child.InferredAncestor != "" {
+		t.Errorf("a nested row needs no marker, its connector already says it — got InferredAncestor %q", child.InferredAncestor)
+	}
+}
+
+// A real Parent edge always wins over what the id string would otherwise
+// imply — inference only ever fires when Parent is empty.
+func TestTreeRowsRealParentEdgeBeatsDottedInference(t *testing.T) {
+	got := treeRows([]beadRow{
+		{Bead: yard.Bead{ID: "a"}},
+		{Bead: yard.Bead{ID: "other"}},
+		{Bead: yard.Bead{ID: "a.1", Parent: "other"}},
+	})
+	byID := map[string]beadRow{}
+	for _, r := range got {
+		byID[r.ID] = r
+	}
+	child := byID["a.1"]
+	if child.Depth != 1 {
+		t.Errorf("a.1 should nest under its real Parent, got depth %d", child.Depth)
+	}
+	if child.InferredAncestor != "" {
+		t.Errorf("a real edge must not also carry an inferred marker, got %q", child.InferredAncestor)
+	}
+	// Prove it landed under "other", not the id-implied "a": "a" must have
+	// no children of its own.
+	if a := byID["a"]; a.Depth != 0 {
+		t.Errorf("'a' should be an unrelated root, got depth %d", a.Depth)
+	}
+}
+
 func TestCarsListIndentsChildrenUnderParents(t *testing.T) {
 	out := renderAt(t, 99, 40, runeKey("2"))
 	parent := strings.Index(out, "conduit-tms-cbl ")
-	child := strings.Index(out, "  conduit-tms-cbl.13")
+	child := strings.Index(out, "|-conduit-tms-cbl.13")
 	if parent < 0 || child < 0 || parent > child {
 		t.Errorf("child should be indented directly under its parent\n---\n%s", out)
+	}
+}
+
+// The connector is the point of this bead: a flat PRI/ID/TITLE list reads as
+// hierarchy-free, so the child row must carry an ASCII "|-" glyph, not just
+// blank indentation a reader has to infer meaning from.
+func TestCarsListShowsAsciiConnectorOnChildRow(t *testing.T) {
+	out := renderAt(t, 99, 40, runeKey("2"))
+	if !strings.Contains(out, "|-conduit-tms-cbl.13") {
+		t.Errorf("child row should carry an ASCII '|-' connector\n---\n%s", out)
+	}
+	for _, boxDrawing := range []string{"├", "└", "│"} {
+		if strings.Contains(out, boxDrawing) {
+			t.Errorf("connectors must be ASCII only, found box-drawing glyph %q\n---\n%s", boxDrawing, out)
+		}
+	}
+}
+
+// The render-level counterpart to TestTreeRowsInfersAncestryFromDottedID: a
+// detached dotted-id child with no ancestor row anywhere in the pool must
+// show an inline marker naming where it came from, not float unexplained at
+// the top level with nothing to say it belongs anywhere. Built as its own
+// fixture rather than folded into fixture() — every test that counts
+// fixture()'s rows would otherwise shift.
+func TestCarsListShowsInferredAncestryMarker(t *testing.T) {
+	y := &yard.Yard{
+		Root: "/repo",
+		Untagged: []yard.Bead{
+			{ID: "yard-tst.9", Title: "Per-lane git sweep spawns two subprocesses", Priority: 3, Status: "open"},
+		},
+	}
+	_, out := renderMulti(t, []string{"2"}, y)
+	if !strings.Contains(out, "(under yard-tst) ") {
+		t.Errorf("a detached dotted-id child should carry an inline ancestry marker\n---\n%s", out)
+	}
+	if strings.Contains(out, "|-yard-tst.9") {
+		t.Errorf("with no ancestor row present there is nothing to nest under, so no connector should be drawn\n---\n%s", out)
+	}
+}
+
+// The marker shares the title's own truncation budget rather than a budget of
+// its own, so on a narrow enough pane there may not be room for both. A
+// marker that ate the whole budget would hide the real title behind it —
+// worse than the pre-existing guarantee that the title column always shows a
+// prefix of the actual title. It must degrade away instead, the same way the
+// header drops its own optional segments under width pressure.
+func TestCarsListDropsAncestryMarkerRatherThanHideTheTitle(t *testing.T) {
+	y := &yard.Yard{
+		Root: "/repo",
+		Untagged: []yard.Bead{
+			{ID: "yard-tst.9", Title: "Per-lane git sweep spawns two subprocesses", Priority: 3, Status: "open"},
+		},
+	}
+	// Narrow enough that titleW floors at 10 — well below what "(under
+	// yard-tst) " (17 columns) would need to leave room for any title text.
+	_, out := renderMultiAt(t, 40, []string{"2"}, y)
+	if !strings.Contains(out, "Per-lane") {
+		t.Errorf("the title must still render even when the marker cannot fit alongside it\n---\n%s", out)
+	}
+	if strings.Contains(out, "(under ya") {
+		t.Errorf("a marker with no room for the title it explains must be dropped whole, not truncated mid-token\n---\n%s", out)
+	}
+}
+
+// Depth-2 nesting spends 4 columns of the id cell's own 22-column budget on
+// "  |-" — exactly what plain two-space-per-level indentation always spent —
+// so a deep dotted family must not be able to push a narrow terminal's line
+// past its width. The package's existing budget tests never exercised more
+// than one level of real nesting; this pins depth 2 explicitly.
+func TestCarsTreeWidthBudgetAtDepthWithConnectors(t *testing.T) {
+	y := &yard.Yard{
+		Root: "/repo",
+		Untagged: []yard.Bead{
+			{ID: "root-bead", Title: "a root bead with real descendants", Priority: 1, Status: "open"},
+			{ID: "root-bead.mid-child-with-a-rather-long-slug", Title: "a middle child",
+				Priority: 1, Status: "open", Parent: "root-bead"},
+			{ID: "root-bead.mid-child-with-a-rather-long-slug.grandchild-deep-enough",
+				Title:    "a grandchild deep enough to exercise depth 2",
+				Priority: 1, Status: "open", Parent: "root-bead.mid-child-with-a-rather-long-slug"},
+		},
+	}
+	for _, width := range []int{60, 70, 80, 100, 120} {
+		var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+		m, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: 40})
+		m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")})
+		out := m.View()
+		for _, line := range strings.Split(out, "\n") {
+			if w := ansi.StringWidth(line); w > width {
+				t.Errorf("width %d: beads line %q is %d columns wide", width, line, w)
+			}
+		}
 	}
 }
 
@@ -1435,6 +1643,69 @@ func TestFilterKeepsAncestorChainVisible(t *testing.T) {
 	}
 }
 
+// The filter reset used to always park the cursor at row 0 — correct when
+// filterRows dropped non-matching rows outright, but wrong now that it keeps
+// a match's ancestor chain visible-but-dimmed: row 0 is often that dimmed
+// ancestor, and the split detail pane would then describe a bead the user
+// never searched for. The cursor must land on the actual match instead.
+func TestFilterResetsCursorToFirstMatchNotAncestor(t *testing.T) {
+	out := render(t, "2", "/", "audience")
+	line := cursorLine(t, out)
+	if !strings.Contains(line, "conduit-tms-cbl.13") {
+		t.Errorf("cursor should land on the real match, not its dimmed ancestor, got %q\n---\n%s", line, out)
+	}
+	if strings.Contains(line, "Broadcast fan-out") {
+		t.Errorf("cursor should not be parked on the dimmed ancestor row, got %q", line)
+	}
+}
+
+// esc clears the filter entirely, so the cursor must snap back to the
+// unfiltered list's own first row rather than staying at whatever numeric
+// index it held while a match was selected inside the (shorter, differently
+// ordered) filtered list. The two cursor resets happen to agree on 0 here —
+// esc's is a literal 0, since clearing the query leaves nothing dimmed — but
+// this pins the observable behaviour regardless of which of them produced it.
+func TestFilterEscRestoresCursorToDefaultFirstRow(t *testing.T) {
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+	m, _ = m.Update(runeKey("2"))
+	m, _ = m.Update(runeKey("/"))
+	m, _ = m.Update(runeKey("audience"))
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	line := cursorLine(t, m.View())
+	if !strings.Contains(line, "conduit-tms-ohxu") {
+		t.Errorf("esc should clear the filter and restore the default (priority-order) first row, got %q\n---\n%s", line, m.View())
+	}
+}
+
+// A filter matching nothing empties the row slice entirely. The reset must
+// not panic reaching into it, and the header must report zero matches.
+func TestFilterMatchingNothingIsSafe(t *testing.T) {
+	out := render(t, "2", "/", "nosuchbeadanywhere")
+	if !strings.Contains(out, "Cars (0)") {
+		t.Errorf("header should report zero matches\n---\n%s", out)
+	}
+	if line := cursorLine(t, out); line != "" {
+		t.Errorf("no row should carry the cursor mark when nothing matches, got %q", line)
+	}
+}
+
+// cursorLine returns the row carrying the cursor mark ("> "), or "" if none
+// does. HasPrefix, not Contains: the cursor mark is ASCII now, so a row
+// whose title happened to contain "> " would otherwise answer for the
+// selected one.
+func cursorLine(t *testing.T, out string) string {
+	t.Helper()
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(ansi.Strip(l), cursorMark) {
+			return l
+		}
+	}
+	return ""
+}
+
 func TestWrapLineBreaksOnWordBoundaries(t *testing.T) {
 	got := wrapLine("aaaa bbbb cccc", 9)
 	want := []string{"aaaa bbbb", "cccc"}
@@ -1508,6 +1779,41 @@ func TestLongDescriptionLinesSoftWrapInsteadOfTruncating(t *testing.T) {
 	}
 	if startLine == endLine {
 		t.Errorf("a long description line should wrap onto multiple rows, not stay on one\n---\n%s", out)
+	}
+}
+
+// The regression this guards (yard-53l): beadDetail budgeted its description
+// with limit := m.bodyHeight()-10 and only truncated `if limit > 0`. On a
+// terminal 16 rows or shorter that budget goes non-positive, the guard never
+// fires, and the whole description renders — scrolling the tab bar and
+// header off the top of the frame. 80x14 on the Cars tab with enter pressed
+// is the measured reproduction: below the 100-column split threshold, so
+// joinPanes' row clip does not apply and only beadDetail's own clamp can
+// save it. The fix clamps the budget to max(1, m.bodyHeight()-10).
+func TestBeadDetailFitsHeightBudgetOnShortTerminals(t *testing.T) {
+	var lines []string
+	for i := 1; i <= 40; i++ {
+		lines = append(lines, fmt.Sprintf("line %d of a description long enough to overflow a short terminal", i))
+	}
+	desc := strings.Join(lines, "\n")
+	y := &yard.Yard{
+		Root: "/repo",
+		Untagged: []yard.Bead{
+			{ID: "long-desc", Title: "Has a long description", Priority: 1, Status: "open", Descriptio: desc},
+		},
+	}
+	for _, height := range []int{14, 16, 20, 40} {
+		var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+		m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: height})
+		m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+		m, _ = m.Update(runeKey("2"))
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		out := m.View()
+
+		got := strings.Split(strings.TrimRight(out, "\n"), "\n")
+		if len(got) > height {
+			t.Errorf("height %d: detail frame is %d lines, want <= %d\n---\n%s", height, len(got), height, out)
+		}
 	}
 }
 
