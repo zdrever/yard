@@ -1,3 +1,10 @@
 {
-  "hooks": {}
+  "hooks": {},
+  "permissions": {
+    "allow": [
+      "Agent",
+      "Bash(git worktree remove *)",
+      "Bash(git worktree prune*)"
+    ]
+  }
 }
