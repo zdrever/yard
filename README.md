@@ -150,6 +150,19 @@ Or from a clone:
 make install    # builds into ~/.local/bin; override with BINDIR=/path
 ```
 
+If you update the binary by hand instead of via `make install`, copy to a temp
+name and rename into place rather than copying straight over the old binary:
+
+```bash
+cp yard ~/.local/bin/yard.new && mv -f ~/.local/bin/yard.new ~/.local/bin/yard
+```
+
+Copying directly onto an existing signed binary's inode leaves the kernel's
+code-signature cache stale, and the next run of it gets killed (exit 137)
+even though `codesign -v` still reports the file valid. Going through a temp
+name and an atomic rename also means a copy that fails partway leaves the
+previous working binary in place instead of no binary at all.
+
 ### The agents
 
 Agents are per-repo unless installed globally, and you will want both of

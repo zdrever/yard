@@ -32,6 +32,7 @@ stale files from yard's own attention drop directory: it deletes only records
 
 ```bash
 gofmt -l .        # must be empty
+go mod tidy -diff # must be empty
 go vet ./...
 go test ./...
 ```
