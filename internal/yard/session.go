@@ -14,12 +14,23 @@ import (
 // ~/.claude/sessions/<pid>.json. The registry is written by Claude Code itself
 // and refreshed within seconds, so yard never has to scrape a terminal.
 type Session struct {
-	PID             int    `json:"pid"`
-	SessionID       string `json:"sessionId"`
-	CWD             string `json:"cwd"`
-	StartedAt       int64  `json:"startedAt"`
-	Version         string `json:"version"`
-	Kind            string `json:"kind"`
+	PID       int    `json:"pid"`
+	SessionID string `json:"sessionId"`
+	CWD       string `json:"cwd"`
+	StartedAt int64  `json:"startedAt"`
+	Version   string `json:"version"`
+	Kind      string `json:"kind"`
+	// JobID is only published for a bg session (Kind == "bg") -- it is the
+	// id claude attach takes. A bg session refuses claude --resume
+	// <sessionId> outright ("Use claude agents to find and attach to it, or
+	// add --fork-session to branch off a copy"), so this is the only handle
+	// by which a background crew can be reopened. It is CLI-published data
+	// and must be read verbatim from this field, never derived from
+	// SessionID: in today's registry jobId happens to equal SessionID's
+	// first eight characters, but that is an accident of the current
+	// implementation, not a contract, and deriving it would silently break
+	// the moment that coincidence stops holding.
+	JobID           string `json:"jobId,omitempty"`
 	Name            string `json:"name"`
 	Status          string `json:"status"`
 	UpdatedAt       int64  `json:"updatedAt"`

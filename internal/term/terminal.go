@@ -18,8 +18,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
 )
@@ -62,6 +64,9 @@ func New(cmd *exec.Cmd, w, h int) (*Terminal, error) {
 	}
 
 	t := &Terminal{
+		// x/vt gives every screen a 10 000-line scrollback from construction
+		// (vt.DefaultScrollbackSize), which is the bound the Conductor wants, so
+		// nothing is configured here.
 		emu:   vt.NewEmulator(w, h),
 		ptmx:  ptmx,
 		cmd:   cmd,
@@ -153,6 +158,82 @@ func (t *Terminal) Render() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.emu.Render()
+}
+
+// scrollbackLen is how far back the child's history can be scrolled.
+//
+// Zero while the child is on the alternate screen. x/vt keeps history for the
+// main screen only, so what Scrollback() holds during a full-screen program is
+// the content from before it started; compositing that above a live
+// full-screen frame would corrupt it, and real terminals do not offer
+// scrollback over the alternate screen either.
+func scrollbackLen(emu *vt.Emulator) int {
+	if emu.IsAltScreen() {
+		return 0
+	}
+	return emu.ScrollbackLen()
+}
+
+// renderFrom renders the screen as seen from offset lines back in history.
+// offset 0 is live; offset n draws n lines of scrollback above the top of the
+// live screen and pushes the same number of live rows off the bottom, so the
+// pane keeps exactly the height it renders at live position.
+func renderFrom(emu *vt.Emulator, offset int) string {
+	bound := scrollbackLen(emu)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > bound {
+		offset = bound
+	}
+	if offset == 0 {
+		return emu.Render()
+	}
+
+	screen := strings.Split(emu.Render(), "\n")
+	h := len(screen)
+
+	sb := emu.Scrollback()
+	if sb == nil {
+		return emu.Render()
+	}
+	n := sb.Len()
+	w := emu.Width()
+
+	lines := make([]string, h)
+	for i := 0; i < h; i++ {
+		idx := n - offset + i
+		if idx < n {
+			// A scrollback line keeps the width it had when Push cloned it;
+			// Resize only ever reflows the live buffer, never
+			// s.scrollback.lines, so a history row survives a window
+			// narrowing at its old, wider width. The live rows below come
+			// straight from emu.Render() at the current width and need no
+			// such clip — only history can be out of step with the pane.
+			lines[i] = ansi.Truncate(sb.Line(idx).Render(), w, "")
+		} else {
+			lines[i] = screen[idx-n]
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ScrollbackLen is how far back the child's history can be scrolled.
+func (t *Terminal) ScrollbackLen() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return scrollbackLen(t.emu)
+}
+
+// RenderFrom renders the screen as seen from offset lines back in history.
+//
+// Locks t.mu for a pure in-memory read, the same way Render does, and never
+// touches the reply pipe drainReplies drains — so unlike emu.Write, it cannot
+// block on the child.
+func (t *Terminal) RenderFrom(offset int) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return renderFrom(t.emu, offset)
 }
 
 // CursorPosition returns the child's cursor position within the screen.

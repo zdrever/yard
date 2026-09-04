@@ -236,6 +236,7 @@ func (m Model) Init() tea.Cmd {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		prevW, prevH := m.width, m.height
 		m.width, m.height = msg.Width, msg.Height
 		// A detail opened at a narrow width has no meaning once the detail
 		// sits beside the list — leaving m.detail set here means a later
@@ -245,6 +246,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.splitPanes() {
 			m.detail = false
 		}
+		// Bubble Tea does not de-dupe SIGWINCH — it resends a WindowSizeMsg
+		// with whatever the tty currently reports on every signal, changed
+		// or not, so a tab switch, an unrelated redraw, or a suspend/resume
+		// can all deliver a same-size message. Only a real size change
+		// reflows a child, so only a real size change may pay for what the
+		// loop below costs: a Resize() per pane, each taking a lock and
+		// issuing a pty ioctl.
+		if msg.Width == prevW && msg.Height == prevH {
+			return m, nil
+		}
 		// Every live pane, not just the visible one: a pane the user is not
 		// looking at keeps running, and would otherwise come back reflowed to
 		// a window size that no longer exists.
@@ -253,6 +264,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if p.term != nil {
 				p.term.Resize(w, h)
 			}
+			// The child reflows on a real resize, so an offset taken before it
+			// no longer names the same lines — snap back to live. The cap is
+			// not refreshed here any more; scrollPane/scrollPaneTo pick it up
+			// fresh the moment a key asks for it. This runs whether or not the
+			// pane currently hosts a child, because it is viewport state on
+			// the pane, not state on the child — that changes nothing today,
+			// since stopPane already zeroes scroll the moment a child goes
+			// away and a pane ensurePane just created starts at zero, but it
+			// makes the branch above provably the only place scroll gets reset
+			// on a resize, checkable even without a child to reflow.
+			p.snapLive()
 		}
 		return m, nil
 
@@ -326,6 +348,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// its last output must not re-arm: that is how duplicate watchers
 		// accumulate across restarts.
 		if p := m.paneFor(msg.key); p != nil && p.term == msg.t {
+			// New output must not yank a scrolled-back reader to the bottom
+			// — but a pane at the live screen has nothing to anchor, so only
+			// ask for the lock follow needs when there is a scroll position
+			// to hold. Every pane's output arrives here, including panes
+			// nobody is looking at, so skipping the lock for the common case
+			// keeps a stuck background child from freezing the Update loop.
+			if p.scroll > 0 {
+				p.follow(p.term.ScrollbackLen())
+			}
 			return m, waitForTerm(msg.key, p.term)
 		}
 		return m, nil
@@ -358,6 +389,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if b := term.Encode(msg); b != nil {
+			// A keypress that goes to the child snaps to live — the reader is
+			// back to watching it as it happens.
+			p.snapLive()
 			_ = p.term.Send(b)
 		}
 		return m, nil
@@ -443,6 +477,13 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// previous conversation is not destroyed, only left behind — it is
 		// still reachable with claude --resume.
 		if m.tab == tabTerm {
+			// An attached crew has no fresh variant, and the guard has to come
+			// before stopPane: declining after it would kill the child R just
+			// refused to restart.
+			if spec, why := m.currentSpec(); why == "" && spec.attached {
+				m.notice = "no fresh session to start on " + m.paneCur
+				return m, nil
+			}
 			m.stopPane(m.paneCur)
 			return m, m.startTerm(true)
 		}
@@ -451,6 +492,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.tab == tabTerm {
 			if p := m.curPane(); p != nil && p.term != nil {
 				m.termFocus = true
+				p.snapLive()
 			}
 			return m, nil
 		}
@@ -481,12 +523,33 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.move(1)
 	case "pgup":
+		if m.tab == tabTerm && !m.termFocus {
+			m.scrollPane(m.pageLines())
+			return m, nil
+		}
 		m.move(-10)
 	case "pgdown":
+		if m.tab == tabTerm && !m.termFocus {
+			m.scrollPane(-m.pageLines())
+			return m, nil
+		}
 		m.move(10)
 	case "g", "home":
+		if m.tab == tabTerm && !m.termFocus {
+			// On a list g is the top; on a terminal the top is the oldest
+			// history, which is the same direction reversed — the terminal's
+			// "top" is further back in time, not closer to index 0.
+			m.scrollPaneTo(1 << 30)
+			return m, nil
+		}
 		m.set(0)
 	case "G", "end":
+		if m.tab == tabTerm && !m.termFocus {
+			// And G's bottom is the live screen, the terminal's equivalent of
+			// a list's last row.
+			m.scrollPaneTo(0)
+			return m, nil
+		}
 		m.set(1 << 30)
 	}
 	return m, nil
@@ -1092,7 +1155,8 @@ func (m Model) helpView() string {
 		{"enter", "give the selected pane focus"},
 		{m.releaseKey, "take focus back from the selected pane"},
 		{"r", "restart the selected pane, resuming its session"},
-		{"R", "restart the selected pane with a fresh session"},
+		{"R", "restart the selected pane with a fresh session (not an attached crew)"},
+		{"pgup pgdn g G", "scroll the pane's history when it is not focused"},
 	}
 	var b strings.Builder
 	b.WriteString(styTitle.Render("  keys") + "\n\n")

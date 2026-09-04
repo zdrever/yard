@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/zachdrever/yard/internal/yard"
 )
@@ -332,6 +333,59 @@ func TestRailGlyphReadsTheRefreshedState(t *testing.T) {
 	var unrefreshed Model
 	if glyph, _ := unrefreshed.railGlyph(l, "feat/alpha"); glyph == "●" {
 		t.Error("a glyph must not claim a live session no refresh ever resolved")
+	}
+}
+
+// The user asked for the rail "down the right side" of the hosted terminal —
+// this pins that placement in the composed frame rather than trusting it to
+// whichever slot conductorView happens to pass the rail into. No pty is
+// needed: composition is pure string work, and a degraded train's notice
+// stands in for a hosted child's screen.
+func TestConductorRailRendersOnTheRight(t *testing.T) {
+	y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+		{Branch: "feat/x", Worktree: yard.Worktree{Path: t.TempDir()}},
+	}}
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})                     // release focus so j drives the rail
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")}) // onto feat/x, which is degraded
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	termW, _ := mm.termSize()
+
+	lines := strings.Split(ansi.Strip(m.View()), "\n")
+
+	var railLine string
+	for _, l := range lines {
+		if strings.Contains(l, "orchestrator") {
+			railLine = l
+			break
+		}
+	}
+	if railLine == "" {
+		t.Fatalf("no line carrying the rail's orchestrator label, got:\n%s", m.View())
+	}
+	if off := strings.Index(railLine, "orchestrator"); off < termW {
+		t.Errorf("orchestrator label at column %d, want at or past the terminal's own column width (%d) — the rail must sit to the right of the terminal, not the left",
+			off, termW)
+	}
+
+	var noticeLine string
+	for _, l := range lines {
+		if strings.Contains(l, "no session on feat/x") {
+			noticeLine = l
+			break
+		}
+	}
+	if noticeLine == "" {
+		t.Fatalf("no line carrying the degraded notice, got:\n%s", m.View())
+	}
+	if off := strings.Index(noticeLine, "no session on feat/x"); off >= termW {
+		t.Errorf("degraded notice at column %d, want well left of the rail's column (%d) — the terminal's own content stays on the left",
+			off, termW)
 	}
 }
 

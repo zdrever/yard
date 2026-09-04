@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -39,6 +40,53 @@ type pane struct {
 	term *term.Terminal
 	cur  termSpec
 	err  error
+
+	// scroll is how many lines back in the child's history this pane is
+	// showing; 0 is the live screen. Per-pane rather than per-Model so moving
+	// along the rail does not lose where the reader was in another train's
+	// output.
+	scroll int
+	// sbLen is the history length the last output message observed. It is
+	// what scroll is clamped against, and what keeps a scrolled-back viewport
+	// anchored to its lines as new ones arrive.
+	sbLen int
+}
+
+// snapLive returns a pane to the live screen. A keypress that reaches the
+// child, or the child regaining focus at all, means the reader is back to
+// watching it live.
+func (p *pane) snapLive() { p.scroll = 0 }
+
+// scrollTo moves the pane's viewport to an absolute offset into history,
+// clamped to what that history actually holds.
+func (p *pane) scrollTo(off int) {
+	if off < 0 {
+		off = 0
+	}
+	if off > p.sbLen {
+		off = p.sbLen
+	}
+	p.scroll = off
+}
+
+// scrollBy moves the pane's viewport delta lines further back into history;
+// negative moves forward, toward live.
+func (p *pane) scrollBy(delta int) { p.scrollTo(p.scroll + delta) }
+
+// follow keeps a scrolled-back viewport on the lines it is showing as new
+// output arrives, rather than letting the content slide up under the reader.
+// A pane at the live screen stays there — following the child is what live
+// means.
+//
+// Once the history is at its bound the oldest line is evicted for every new
+// one, so sbLen stops growing and the view does drift; there is nothing left
+// to anchor against.
+func (p *pane) follow(sbLen int) {
+	if grown := sbLen - p.sbLen; grown > 0 && p.scroll > 0 {
+		p.scroll += grown
+	}
+	p.sbLen = sbLen
+	p.scrollTo(p.scroll)
 }
 
 // The key on both messages says which pane the child belongs to; the terminal
@@ -104,6 +152,14 @@ type termSpec struct {
 	// It is a flag rather than a pre-stripped argv so that termCur keeps the
 	// resumable form and a later restart with r can put it back.
 	fresh bool
+
+	// attached marks a child that joins an ALREADY-RUNNING session rather than
+	// starting one of its own — `claude attach <jobId>`, where the job is the
+	// session. Such a spec has no fresh variant: stripping flags cannot produce
+	// one, and creating one would mean yard spawning a crew, which the
+	// no-mutation invariant forbids. R reads this and declines instead of
+	// silently repeating what r does.
+	attached bool
 }
 
 // startChild hosts one child in the pane under key. A pane hosts a single
@@ -173,6 +229,7 @@ func (m *Model) startChildFocused(key string, spec termSpec) tea.Cmd {
 	cmd := m.startChild(key, spec)
 	if p := m.paneFor(key); p != nil && p.term != nil {
 		m.termFocus = true
+		p.snapLive()
 	}
 	return cmd
 }
@@ -191,7 +248,10 @@ func (m *Model) startTerm(fresh bool) tea.Cmd {
 	if why != "" {
 		return nil // degraded; termView renders the reason itself
 	}
-	spec.fresh = fresh
+	// An attached child joins a running session; there is no fresh form of
+	// it to strip flags down to. Enforced here as well as at the R key so
+	// the property holds for every caller, not just the one that asks.
+	spec.fresh = fresh && !spec.attached
 	return m.startChildFocused(m.paneCur, spec)
 }
 
@@ -239,6 +299,13 @@ func (m Model) selectedLane() *yard.Lane {
 // degrades through — the Trains tab's cursor and the rail's own cursor both
 // resolve a lane and hand it here, so a train fails the same way no matter
 // which list selected it.
+//
+// The child differs by session kind: an interactive session is opened as a
+// second client on its transcript with `claude --resume <sessionId>`, while a
+// background session (Kind == "bg") refuses that outright and is opened with
+// `claude attach <jobId>`, the CLI's own supported path for a bg job. An
+// absent or empty Kind — an older registry entry, or one yard has not caught
+// up on — takes the interactive path, which is the safe default.
 func (m Model) sessionSpecFor(l *yard.Lane) (termSpec, string) {
 	if l == nil {
 		return termSpec{}, "no train selected"
@@ -248,11 +315,31 @@ func (m Model) sessionSpecFor(l *yard.Lane) (termSpec, string) {
 	if s == nil {
 		return termSpec{}, "no session on " + l.Branch
 	}
-	if s.SessionID == "" {
-		return termSpec{}, "no session id to resume on " + l.Branch
-	}
 	if !s.Live() {
 		return termSpec{}, "the session on " + l.Branch + " is no longer running"
+	}
+	// Liveness is universal so it stays above this fork, but each arm below
+	// must guard exactly the id IT uses: "no session id to resume" names the
+	// resume argv specifically, and would be a category error applied to the
+	// attach path, which never touches SessionID. A session with no id at all
+	// can still reach a lane, because the lane join attaches sessions by cwd
+	// path segments, not by session id.
+	//
+	// No filesystem check is made here for whether the job the attach argv
+	// names still exists. sessionSpecFor runs on every train on every
+	// refresh (refreshRailState) and again on the draw path whenever the
+	// selected pane has no live child — and a draw happens on every byte any
+	// hosted child emits — so this has to stay pure. It would also be a
+	// TOCTOU with no payoff: `claude attach` reports its own failure into the
+	// pane, which the pane already surfaces.
+	if s.Kind == "bg" {
+		if s.JobID == "" {
+			return termSpec{}, "no job id to attach to on " + l.Branch
+		}
+		return termSpec{argv: []string{"claude", "attach", s.JobID}, dir: l.Worktree.Path, attached: true}, ""
+	}
+	if s.SessionID == "" {
+		return termSpec{}, "no session id to resume on " + l.Branch
 	}
 	return termSpec{argv: []string{"claude", "--resume", s.SessionID}, dir: l.Worktree.Path}, ""
 }
@@ -295,6 +382,7 @@ func (m Model) openSession() (tea.Model, tea.Cmd) {
 
 	if p := m.paneFor(key); p != nil && p.term != nil {
 		m.termFocus = true
+		p.snapLive()
 		return m, nil
 	}
 	return m, m.startChildFocused(key, spec)
@@ -354,6 +442,45 @@ func (m Model) termSize() (int, int) {
 	return w, h
 }
 
+// pageLines is how far pgup and pgdn move: a screenful less one line, so a
+// page keeps one line of context rather than jumping blind.
+func (m Model) pageLines() int {
+	_, h := m.termSize()
+	return max(1, h-1)
+}
+
+// scrollPane moves the selected pane's viewport delta lines back into history
+// (negative moves forward, toward live). Scrolling is a yard gesture: the key
+// handler reaches it only while the pane does not have focus, because a
+// focused child owns every key, including its own scrollback if it runs one.
+func (m Model) scrollPane(delta int) {
+	if p := m.curPane(); p != nil {
+		// The cap is read here, at the moment a key asks for it, rather than
+		// kept fresh on every output message — that would mean taking
+		// Terminal.mu on the Update goroutine for panes nobody is scrolling.
+		// A quiet background pane that termOutputMsg never follows would
+		// otherwise be stuck with a stale (often zero) cap the first time
+		// the rail selects it; refreshing here closes that hole.
+		if p.term != nil {
+			p.sbLen = p.term.ScrollbackLen()
+		}
+		p.scrollBy(delta)
+	}
+}
+
+// scrollPaneTo moves the selected pane's viewport to an absolute offset,
+// clamped by the pane. 1<<30 is "the oldest line there is", matching set()'s
+// own idiom for jumping to the end of a list.
+func (m Model) scrollPaneTo(off int) {
+	if p := m.curPane(); p != nil {
+		// See scrollPane: refresh the cap here rather than speculatively.
+		if p.term != nil {
+			p.sbLen = p.term.ScrollbackLen()
+		}
+		p.scrollTo(off)
+	}
+}
+
 // stopPane kills one pane's child and clears it. The pane itself is kept: its
 // spec is what r restarts, and an exited child still has its notice to render.
 func (m *Model) stopPane(key string) {
@@ -366,6 +493,9 @@ func (m *Model) stopPane(key string) {
 		p.term = nil
 	}
 	p.err = nil
+	// The child's history goes with the child; a restarted pane starts live.
+	p.scroll = 0
+	p.sbLen = 0
 	if key == m.paneCur {
 		m.termFocus = false
 	}
@@ -417,11 +547,13 @@ func (m Model) termView() string {
 
 	// The emulator renders a full screen of its own; hand it through
 	// untouched so the child's styling survives.
-	screen := p.term.Render()
+	screen := p.term.RenderFrom(p.scroll)
 	if exited, _ := p.term.Exited(); exited {
 		return screen + "\n" + styFaint.Render("  [exited — press r to restart]")
 	}
-	if m.termFocus {
+	// The cursor overlay only means anything at live position — scrolled back,
+	// the cell it would mark is no longer even on screen.
+	if m.termFocus && p.scroll == 0 {
 		x, y := p.term.CursorPosition()
 		screen = drawCursor(screen, x, y)
 	}
@@ -507,11 +639,68 @@ func (m Model) startedCommand() []string {
 	return spec.argv
 }
 
+// noticeHint composes "<notice> · <tail>" for the width available, giving the
+// tail's columns priority over the notice's. Truncate cuts from the right,
+// and the tail — the fixed key(s) that lead back to a live, controllable
+// pane — always sits on the right of the notice, so truncating the composed
+// string whole (the bug this fixes) drops the tail first on overflow: the
+// exact opposite of what both call sites' comments promise. Reserving the
+// tail's width up front and truncating only the notice into what remains
+// keeps that promise; the notice is the part that can afford an ellipsis.
+// When there is not even room for the tail alone, the notice is dropped
+// entirely and the tail itself is what gets truncated — the way back is
+// worth more than the reason.
+func (m Model) noticeHint(tail string) string {
+	if m.width <= 0 {
+		return m.notice + footerSep + tail
+	}
+	budget := m.width - runewidth.StringWidth(footerSep) - runewidth.StringWidth(tail)
+	if budget <= 0 {
+		return Truncate(tail, m.width)
+	}
+	return Truncate(m.notice, budget) + footerSep + tail
+}
+
 // termFooter replaces the normal footer while the Terminal tab is open, since
 // the usual "? help · q quit" keys are being forwarded to the child.
 func (m Model) termFooter() string {
 	if p := m.curPane(); m.termFocus && p != nil && p.term != nil {
 		return "\n" + styFaint.Render(fmt.Sprintf("keys go to the child · %s to release", m.releaseKey)) + "\n"
 	}
-	return "\n" + styFaint.Render("j/k select · enter focus · r restart · R fresh · 1 trains · 2 cars · q quit") + "\n"
+	if p := m.curPane(); p != nil && p.scroll > 0 {
+		unit := "lines"
+		if p.scroll == 1 {
+			unit = "line"
+		}
+		// The indicator must not crowd out the way back — q and enter are
+		// exactly what a reader scrolled back into history reaches for.
+		hint := fmt.Sprintf("scrolled back %d %s · pgup/pgdn · g oldest · G live · enter focus · q quit", p.scroll, unit)
+		if m.notice != "" {
+			// A notice competing with the full indicator for space can push
+			// "G live" off the edge of a narrow terminal — the one way back
+			// to a live pane. Drop the indicator down to that bare minimum
+			// while the notice is showing; it returns on the very next
+			// keypress, which clears the notice.
+			hint = m.noticeHint("G live · q quit")
+		}
+		return "\n" + styFaint.Render(hint) + "\n"
+	}
+	// Read the attached flag as a plain field, never through currentSpec or
+	// sessionSpecFor: this runs on every draw, and every draw runs again on
+	// every byte a hosted child emits, so a liveness syscall here would be a
+	// regression. See railWhy's doc comment for why the render path only
+	// ever reads state resolved elsewhere.
+	restart := "r restart · R fresh"
+	if p := m.curPane(); p != nil && p.cur.attached {
+		restart = "r reattach"
+	}
+	hint := "j/k select · enter focus · pgup/pgdn scroll · " + restart + " · 1 trains · 2 cars · q quit"
+	if m.notice != "" {
+		// As above: prepending to the full hint can push the remedy — the
+		// restart/reattach key — off the edge of a narrow terminal, which is
+		// exactly backwards when the notice itself is reporting that R
+		// declined. Show only the notice and the minimal way forward.
+		hint = m.noticeHint(restart + footerSep + "q quit")
+	}
+	return "\n" + styFaint.Render(hint) + "\n"
 }

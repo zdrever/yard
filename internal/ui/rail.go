@@ -229,15 +229,14 @@ func (m Model) railRow(key, label string, l *yard.Lane, selected bool, width int
 	return cursor + style.Render(glyph) + " " + text + "\n"
 }
 
-// conductorView lays the rail beside the terminal pane. It is the only place
-// the rail renders — the Conductor tab is the only place a pane is ever
-// shown — while termSize()'s own width subtraction keeps every pane's pty
-// matching this layout even for a resize that lands while the user is
-// looking at another tab.
+// conductorView lays the terminal pane beside the rail, rail on the right —
+// the side the user asked for. It is the only place the rail renders — the
+// Conductor tab is the only place a pane is ever shown — while termSize()'s
+// own width subtraction keeps every pane's pty matching this layout even for
+// a resize that lands while the user is looking at another tab.
 func (m Model) conductorView() string {
-	leftW := railWidth - 2 // joinPanes adds its own two-column gutter
-	_, h := m.termSize()
-	right := m.termView()
+	termW, h := m.termSize() // the terminal's own column budget: joinPanes' fixed column now
+	term := m.termView()
 	// +2 over the raw pty height: an exited or degraded pane's notice is an
 	// extra line appended after a full screen of content, and joinPanes would
 	// otherwise clip exactly that line off, the same margin beadsView keeps
@@ -245,6 +244,6 @@ func (m Model) conductorView() string {
 	// a fixed few lines tall regardless of h, so the budget takes whichever is
 	// taller — otherwise a short window clips a failed start's "press r to
 	// retry" off the bottom, which is the one line that says how to recover.
-	rows := max(h+2, len(splitBlock(right)))
-	return joinPanes(m.railView(leftW), right, leftW, rows)
+	rows := max(h+2, len(splitBlock(term)))
+	return joinPanes(term, m.railView(railWidth-2), termW, rows)
 }

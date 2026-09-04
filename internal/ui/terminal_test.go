@@ -10,6 +10,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/zachdrever/yard/internal/term"
 	"github.com/zachdrever/yard/internal/yard"
@@ -392,8 +393,9 @@ func TestSessionSpecResolvesTheSelectedTrain(t *testing.T) {
 func TestSessionSpecDegrades(t *testing.T) {
 	wt := t.TempDir()
 	cases := []struct {
-		name string
-		y    *yard.Yard
+		name       string
+		y          *yard.Yard
+		wantReason string
 	}{
 		{
 			name: "no lanes at all",
@@ -411,6 +413,7 @@ func TestSessionSpecDegrades(t *testing.T) {
 				{Branch: "feat/x", Worktree: yard.Worktree{Path: wt},
 					Sessions: []yard.Session{{SessionID: "", PID: os.Getpid()}}},
 			}},
+			wantReason: "no session id to resume on feat/x",
 		},
 		{
 			name: "session not live",
@@ -418,6 +421,38 @@ func TestSessionSpecDegrades(t *testing.T) {
 				{Branch: "feat/x", Worktree: yard.Worktree{Path: wt},
 					Sessions: []yard.Session{{SessionID: "sess-x", PID: 0}}},
 			}},
+			wantReason: "the session on feat/x is no longer running",
+		},
+		{
+			// Liveness is checked before the missing-id check, so a dead
+			// session with no session id reports that it is dead rather than
+			// that it has no id to resume — the reason a reader wants first.
+			name: "empty session id and not live",
+			y: &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+				{Branch: "feat/x", Worktree: yard.Worktree{Path: wt},
+					Sessions: []yard.Session{{SessionID: "", PID: 0}}},
+			}},
+			wantReason: "the session on feat/x is no longer running",
+		},
+		{
+			// A bg session with no job id has no handle claude attach can use —
+			// its SessionID is a red herring, --resume refuses a bg session.
+			name: "bg session with empty job id",
+			y: &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+				{Branch: "feat/x", Worktree: yard.Worktree{Path: wt},
+					Sessions: []yard.Session{{SessionID: "sess-x", Kind: "bg", JobID: "", PID: os.Getpid()}}},
+			}},
+			wantReason: "no job id to attach to on feat/x",
+		},
+		{
+			// A dead bg session must degrade the same way a dead interactive
+			// one does, before the fork even looks at the job id.
+			name: "bg session not live",
+			y: &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+				{Branch: "feat/x", Worktree: yard.Worktree{Path: wt},
+					Sessions: []yard.Session{{SessionID: "sess-x", Kind: "bg", JobID: "job-1", PID: 0}}},
+			}},
+			wantReason: "the session on feat/x is no longer running",
 		},
 	}
 
@@ -433,6 +468,107 @@ func TestSessionSpecDegrades(t *testing.T) {
 			}
 			if why == "" {
 				t.Errorf("%s: expected a non-empty reason", c.name)
+			}
+			if c.wantReason != "" && why != c.wantReason {
+				t.Errorf("%s: reason = %q, want %q", c.name, why, c.wantReason)
+			}
+		})
+	}
+}
+
+// A bg session must be opened with `claude attach <jobId>`, never
+// `--resume <sessionId>` — a bg agent refuses --resume outright. The job id
+// here is deliberately not a prefix of the session id, so an implementation
+// that derives the job id from SessionID (rather than reading the published
+// JobID field) cannot pass this test by accident.
+func TestSessionSpecAttachesABackgroundSession(t *testing.T) {
+	wt := t.TempDir()
+	y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+		{Branch: "feat/x", Worktree: yard.Worktree{Path: wt},
+			Sessions: []yard.Session{{SessionID: "sess-alpha-full", Kind: "bg", JobID: "job-77", PID: os.Getpid()}}},
+	}}
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+
+	spec, why := m.(Model).sessionSpec()
+	if why != "" {
+		t.Fatalf("bg session with a job id should resolve, got reason %q", why)
+	}
+	if got, want := strings.Join(spec.argv, " "), "claude attach job-77"; got != want {
+		t.Errorf("argv = %q, want %q", got, want)
+	}
+	if spec.dir != wt {
+		t.Errorf("dir = %q, want %q", spec.dir, wt)
+	}
+	// attached is what tells R there is no fresh variant to start — the bg
+	// arm is the one and only place that sets it.
+	if !spec.attached {
+		t.Error("a bg session's spec must be marked attached")
+	}
+}
+
+// The bg arm never reads SessionID, so a bg session missing one must still
+// attach on its job id. This pins the ordering: checking SessionID before
+// the kind fork would wrongly degrade this to "no session id to resume".
+func TestSessionSpecAttachesABackgroundSessionWithNoSessionID(t *testing.T) {
+	wt := t.TempDir()
+	y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+		{Branch: "feat/x", Worktree: yard.Worktree{Path: wt},
+			Sessions: []yard.Session{{SessionID: "", Kind: "bg", JobID: "job-77", PID: os.Getpid()}}},
+	}}
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+
+	spec, why := m.(Model).sessionSpec()
+	if why != "" {
+		t.Fatalf("bg session with no session id should resolve, got reason %q", why)
+	}
+	if got, want := strings.Join(spec.argv, " "), "claude attach job-77"; got != want {
+		t.Errorf("argv = %q, want %q", got, want)
+	}
+	if spec.dir != wt {
+		t.Errorf("dir = %q, want %q", spec.dir, wt)
+	}
+}
+
+// An interactive session, and a session whose Kind is empty (an older
+// registry entry, before this field existed), must both take the --resume
+// path unchanged. This pins that the attach fork is opt-in: only an explicit
+// Kind == "bg" diverts, everything else keeps behaving exactly as before.
+func TestSessionSpecNonBackgroundKindsStillResume(t *testing.T) {
+	wt := t.TempDir()
+	cases := []struct {
+		name string
+		kind string
+	}{
+		{name: "kind interactive", kind: "interactive"},
+		{name: "kind absent", kind: ""},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+				{Branch: "feat/x", Worktree: yard.Worktree{Path: wt},
+					Sessions: []yard.Session{{SessionID: "sess-x", Kind: c.kind, PID: os.Getpid()}}},
+			}}
+			var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+			m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+			m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+
+			spec, why := m.(Model).sessionSpec()
+			if why != "" {
+				t.Fatalf("%s: should resolve, got reason %q", c.name, why)
+			}
+			if got, want := strings.Join(spec.argv, " "), "claude --resume sess-x"; got != want {
+				t.Errorf("%s: argv = %q, want %q", c.name, got, want)
+			}
+			// The --resume arm never marks its spec attached — only the bg
+			// arm does, and this case (interactive, and Kind absent) is
+			// exactly the two ways to reach the --resume arm.
+			if spec.attached {
+				t.Errorf("%s: spec must not be marked attached", c.name)
 			}
 		})
 	}
@@ -643,6 +779,368 @@ func hostPane(t *testing.T, m tea.Model, key string, argv ...string) tea.Model {
 	return mm
 }
 
+// hostAttachedPane is hostPane's sibling for the R-decline tests: it hosts
+// key with a spec marked attached, and leaves the Conductor tab open on that
+// pane so a key press reaches the r/R handlers. It never goes through
+// sessionSpecFor — no test may let a real `claude attach` reach exec — so
+// argv is always the caller's harmless stand-in; attached is the only thing
+// under test. Unlike hostPane it does not require p.term != nil: startChild
+// sets p.cur before the pty is created, so this stays usable in a sandbox
+// with no pty, where the field is exactly what these tests read.
+func hostAttachedPane(t *testing.T, m tea.Model, key string, argv ...string) tea.Model {
+	t.Helper()
+	mm := m.(Model)
+	mm.startChild(key, termSpec{argv: argv, attached: true})
+	if mm.paneFor(key) == nil {
+		t.Fatalf("could not host %v in pane %q", argv, key)
+	}
+	mm.tab = tabTerm
+	mm.paneCur = key
+	return mm
+}
+
+// R on an attached pane must decline rather than silently repeat what r
+// does: the job IS the session, and a "fresh" variant would mean yard
+// spawning a crew, which the no-mutation invariant forbids. The child
+// pointer assertion is the one that would pin the guard's ordering on a
+// machine where term.New succeeds — in this sandbox there is no pty, so
+// term.New fails, p.term is nil before and after, and that comparison can
+// never fail even against a guard wrongly placed after stopPane. The
+// scroll/sbLen/err assertions below are what actually hold here: they are
+// seeded with values stopPane unconditionally clobbers (see stopPane in
+// terminal.go), values that do not depend on a live child, so a guard
+// placed after stopPane would still be caught by them even with no pty.
+func TestRDeclinesOnAnAttachedPane(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	key := "feat/attached"
+	m = hostAttachedPane(t, m, key, "sh", "-c", "sleep 5")
+	defer func() { cleanup(m) }()
+
+	before := childOf(m, key)
+
+	mm := m.(Model)
+	p := mm.paneFor(key)
+	if p == nil {
+		t.Fatal("could not find the hosted pane")
+	}
+	p.scroll = 7
+	p.sbLen = 42
+	p.err = errors.New("seeded to prove stopPane did not run")
+	wantScroll, wantSbLen, wantErr := p.scroll, p.sbLen, p.err
+	m = mm
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("R")})
+
+	mm = m.(Model)
+	if want := "no fresh session to start on " + key; mm.notice != want {
+		t.Errorf("notice = %q, want %q", mm.notice, want)
+	}
+	if specOf(m, key).fresh {
+		t.Error("R must not mark an attached spec fresh")
+	}
+	if childOf(m, key) != before {
+		t.Error("R must not have touched the child — the guard must run before stopPane")
+	}
+	p = mm.paneFor(key)
+	if p == nil {
+		t.Fatal("pane vanished after R")
+	}
+	if p.scroll != wantScroll {
+		t.Errorf("p.scroll = %d, want %d unchanged — stopPane must not have run", p.scroll, wantScroll)
+	}
+	if p.sbLen != wantSbLen {
+		t.Errorf("p.sbLen = %d, want %d unchanged — stopPane must not have run", p.sbLen, wantSbLen)
+	}
+	if p.err != wantErr {
+		t.Errorf("p.err = %v, want %v unchanged — stopPane must not have run", p.err, wantErr)
+	}
+}
+
+// r on an attached pane keeps reattaching, unchanged by the R guard, and
+// clears any notice R left behind — every keypress clears m.notice before
+// the switch runs, r included.
+func TestRReattachesAnAttachedPane(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	key := "feat/attached-r"
+	m = hostAttachedPane(t, m, key, "sh", "-c", "sleep 5")
+
+	mm := m.(Model)
+	mm.notice = "no fresh session to start on " + key // simulate a stale R decline
+	m = mm
+	defer func() { cleanup(m) }()
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+
+	mm = m.(Model)
+	if mm.notice != "" {
+		t.Errorf("r should have cleared the stale notice, got %q", mm.notice)
+	}
+	if specOf(m, key).fresh {
+		t.Error("r must never mark the spec fresh")
+	}
+}
+
+// startTerm itself must refuse to mark an attached spec fresh, independent
+// of the R key: the key handler is not startTerm's only caller, and the
+// property has to hold for every one of them. stopPane runs first so the
+// pane starts this call with no live child, the same state R leaves it in
+// after declining — the way startTerm would actually be reached again.
+func TestStartTermCannotMakeAttachedSpecFresh(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	key := "feat/attached-fresh"
+	m = hostAttachedPane(t, m, key, "sh", "-c", "sleep 5")
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	mm.stopPane(key)
+	mm.startTerm(true)
+
+	if specOf(mm, key).fresh {
+		t.Error("startTerm(true) must not mark an attached spec fresh")
+	}
+}
+
+// termFooter must not advertise "R fresh" on an attached pane — there is no
+// fresh variant to offer — and must swap in "r reattach" instead. An
+// ordinary pane keeps advertising both exactly as before.
+func TestTermFooterReflectsAttachedVsOrdinaryPane(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	key := "feat/attached-footer"
+	m = hostAttachedPane(t, m, key, "sh", "-c", "sleep 5")
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	footer := mm.termFooter()
+	if !strings.Contains(footer, "r reattach") {
+		t.Errorf("attached pane footer should offer r reattach, got:\n%s", footer)
+	}
+	if strings.Contains(footer, "R fresh") {
+		t.Errorf("attached pane footer must not advertise R fresh, got:\n%s", footer)
+	}
+
+	// An ordinary (never-hosted) pane, by contrast, keeps offering both.
+	mm.paneCur = orchestratorPane
+	ordinary := mm.termFooter()
+	if !strings.Contains(ordinary, "r restart") || !strings.Contains(ordinary, "R fresh") {
+		t.Errorf("an ordinary pane footer should still offer r restart and R fresh, got:\n%s", ordinary)
+	}
+}
+
+// m.notice would otherwise be invisible on the Conductor tab: footer() is
+// what normally renders it, but View() calls termFooter() instead while the
+// Terminal tab is open (see termFooter's own doc comment). The default,
+// unfocused, unscrolled branch has to prepend it.
+func TestTermFooterRendersNotice(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	mm := m.(Model)
+	mm.notice = "no fresh session to start on feat/x"
+
+	footer := mm.termFooter()
+	if !strings.Contains(footer, mm.notice) {
+		t.Errorf("termFooter should render the notice, got:\n%s", footer)
+	}
+}
+
+// The scrolled-back branch is a separate return path from the default one,
+// and needs its own coverage: a notice set while scrolled must still show.
+func TestTermFooterRendersNoticeWhileScrolled(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	mm := m.(Model)
+	// No child needs to be spawned to reach the scrolled branch — it only
+	// requires p.scroll > 0, and p.term == nil already skips the focused
+	// branch above it. ensurePane keeps this test from leaking a real pty
+	// child, unlike startChild.
+	p := mm.ensurePane(orchestratorPane)
+	p.scroll = 3
+	mm.notice = "no fresh session to start on feat/x"
+
+	footer := mm.termFooter()
+	if !strings.Contains(footer, mm.notice) {
+		t.Errorf("termFooter should render the notice while scrolled, got:\n%s", footer)
+	}
+}
+
+// This is the test that pins the whole defect. Truncate cuts from the
+// right, and both notice branches put the notice on the LEFT and the remedy
+// on the RIGHT, so a right-truncate to the terminal width drops exactly the
+// remedy the comments above each branch promise to protect. "feat/drive-
+// attached-crews-and-scrollback-fix" (44 columns) is long enough that the
+// composed hint — 73 columns of notice + 3 of separator + 19 of tail — runs
+// to 95 columns, well past an 80-column terminal, so this actually exercises
+// the cut, unlike the short-branch tests below it which never reach 80
+// columns at all. termFooter has to fit the composed line itself and choose
+// to spend the missing width on the notice, not the remedy.
+func TestTermFooterKeepsTheRemedyWhenTheNoticeOverflowsAttached(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	key := "feat/drive-attached-crews-and-scrollback-fix"
+	m = hostAttachedPane(t, m, key, "sh", "-c", "sleep 5")
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	mm.notice = "no fresh session to start on " + key
+
+	footer := mm.termFooter()
+	if w := ansi.StringWidth(footer); w > 80 {
+		t.Errorf("termFooter width = %d, want <= 80; got:\n%s", w, footer)
+	}
+	if !strings.Contains(footer, "r reattach") {
+		t.Errorf("termFooter must keep the remedy (r reattach) on screen, got:\n%s", footer)
+	}
+	if !strings.Contains(footer, "q quit") {
+		t.Errorf("termFooter must keep q quit on screen, got:\n%s", footer)
+	}
+	// The notice is what gave way: only a recognizable head of it should
+	// survive, not the whole thing (which would mean the remedy was cut
+	// instead, or that nothing was fit to the width at all).
+	if !strings.Contains(footer, "no fresh session to start on") {
+		t.Errorf("termFooter should keep the head of the notice, got:\n%s", footer)
+	}
+}
+
+// The scrolled branch has the same failure mode as the default one: the
+// notice can push "G live" — the only way back to the live screen — off the
+// edge of the frame, and "q quit" with it. Same overflowing branch as the
+// attached test above (95 -> 91 columns composed, since the scrolled tail is
+// shorter), still well past 80.
+func TestTermFooterKeepsTheRemedyWhenTheNoticeOverflowsScrolled(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	mm := m.(Model)
+	p := mm.ensurePane(orchestratorPane)
+	p.scroll = 3
+	key := "feat/drive-attached-crews-and-scrollback-fix"
+	mm.notice = "no fresh session to start on " + key
+
+	footer := mm.termFooter()
+	if w := ansi.StringWidth(footer); w > 80 {
+		t.Errorf("termFooter width = %d, want <= 80; got:\n%s", w, footer)
+	}
+	if !strings.Contains(footer, "G live") {
+		t.Errorf("termFooter must keep the remedy (G live) on screen, got:\n%s", footer)
+	}
+	if !strings.Contains(footer, "q quit") {
+		t.Errorf("termFooter must keep q quit on screen, got:\n%s", footer)
+	}
+	if !strings.Contains(footer, "no fresh session to start on") {
+		t.Errorf("termFooter should keep the head of the notice, got:\n%s", footer)
+	}
+}
+
+// At an 80-column terminal, a 25-column branch composes a hint that never
+// reaches 80 columns in either notice branch, so nothing here truncates —
+// this only pins that the untruncated case still shows both the notice and
+// the remedy in full. It does NOT exercise the truncation path; see
+// TestTermFooterKeepsTheRemedyWhenTheNoticeOverflowsAttached above for that.
+func TestTermFooterNoticeAndRemedyBothFitAtEightyColumnsAttached(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	key := "feat/drive-attached-crews"
+	m = hostAttachedPane(t, m, key, "sh", "-c", "sleep 5")
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	mm.notice = "no fresh session to start on " + key
+
+	footer := mm.termFooter()
+	if w := ansi.StringWidth(footer); w > 80 {
+		t.Errorf("termFooter width = %d, want <= 80; got:\n%s", w, footer)
+	}
+	if !strings.Contains(footer, mm.notice) {
+		t.Errorf("termFooter should still contain the notice, got:\n%s", footer)
+	}
+	if !strings.Contains(footer, "r reattach") {
+		t.Errorf("termFooter must keep the remedy (r reattach) on screen, got:\n%s", footer)
+	}
+}
+
+// Same non-truncating case for the scrolled branch: nothing here overflows
+// 80 columns, so this only pins that both the notice and the remedy show in
+// full when there was room for both. See
+// TestTermFooterKeepsTheRemedyWhenTheNoticeOverflowsScrolled for the case
+// that actually exercises the cut.
+func TestTermFooterNoticeAndRemedyBothFitAtEightyColumnsScrolled(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	mm := m.(Model)
+	p := mm.ensurePane(orchestratorPane)
+	p.scroll = 3
+	mm.notice = "no fresh session to start on feat/drive-attached-crews"
+
+	footer := mm.termFooter()
+	if w := ansi.StringWidth(footer); w > 80 {
+		t.Errorf("termFooter width = %d, want <= 80; got:\n%s", w, footer)
+	}
+	if !strings.Contains(footer, mm.notice) {
+		t.Errorf("termFooter should still contain the notice, got:\n%s", footer)
+	}
+	if !strings.Contains(footer, "G live") {
+		t.Errorf("termFooter must keep the remedy (G live) on screen, got:\n%s", footer)
+	}
+}
+
+// A terminal narrower than even the fixed tail ("r reattach · q quit" is 19
+// columns) leaves nothing for the notice at all. termFooter must still stay
+// inside the width and must not panic; the code's choice at this extreme is
+// to keep as much of the tail — the way back — as fits, and drop the notice
+// entirely, since the tail is what noticeHint falls back to truncating once
+// its budget for the notice goes negative.
+func TestTermFooterNoticeHintDegenerateWidth(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	key := "feat/drive-attached-crews-and-scrollback-fix"
+	m = hostAttachedPane(t, m, key, "sh", "-c", "sleep 5")
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	mm.notice = "no fresh session to start on " + key
+	mm.width = 10
+
+	footer := mm.termFooter()
+	if w := ansi.StringWidth(footer); w > 10 {
+		t.Errorf("termFooter width = %d, want <= 10; got:\n%s", w, footer)
+	}
+	// Truncate("r reattach · q quit", 10) yields "r reattac…" — check a
+	// prefix of the tail, not the whole thing, since the tail itself is cut.
+	if !strings.Contains(footer, "r reatta") {
+		t.Errorf("termFooter should keep a head of the tail at this width, got:\n%s", footer)
+	}
+	if strings.Contains(footer, "no fresh") {
+		t.Errorf("termFooter should drop the notice entirely at this width, got:\n%s", footer)
+	}
+}
+
+// With no notice set, both the ordinary and attached default hints must be
+// byte-for-byte what they were before this fix — the notice-fitting logic
+// must not touch the common, no-notice path.
+func TestTermFooterNoNoticeHintsUnchanged(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	key := "feat/drive-attached-crews"
+	m = hostAttachedPane(t, m, key, "sh", "-c", "sleep 5")
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	attached := ansi.Strip(mm.termFooter())
+	wantAttached := "\nj/k select · enter focus · pgup/pgdn scroll · r reattach · 1 trains · 2 cars · q quit\n"
+	if attached != wantAttached {
+		t.Errorf("attached hint = %q, want %q", attached, wantAttached)
+	}
+
+	mm.paneCur = orchestratorPane
+	ordinary := ansi.Strip(mm.termFooter())
+	wantOrdinary := "\nj/k select · enter focus · pgup/pgdn scroll · r restart · R fresh · 1 trains · 2 cars · q quit\n"
+	if ordinary != wantOrdinary {
+		t.Errorf("ordinary hint = %q, want %q", ordinary, wantOrdinary)
+	}
+}
+
 // Two panes must run at once, and a keystroke must reach only the one the
 // Conductor is showing — the whole point of keying them.
 func TestPanesCoexistAndInputGoesToTheSelectedOne(t *testing.T) {
@@ -698,6 +1196,118 @@ func TestTermOutputRoutesByPane(t *testing.T) {
 }
 
 var errStale = errors.New("stale")
+
+// follow must anchor a scrolled-back viewport on the lines it is already
+// showing as new output grows the history, and must leave a live pane
+// (scroll 0) alone — that pane is supposed to track the child, not history.
+func TestFollowKeepsScrolledContentInPlace(t *testing.T) {
+	p := &pane{sbLen: 100, scroll: 20}
+	p.follow(110)
+	if p.scroll != 30 {
+		t.Errorf("scroll after follow = %d, want 30 (grew by the same 10 lines sbLen grew by)", p.scroll)
+	}
+	if p.sbLen != 110 {
+		t.Errorf("sbLen after follow = %d, want 110", p.sbLen)
+	}
+
+	live := &pane{sbLen: 100, scroll: 0}
+	live.follow(110)
+	if live.scroll != 0 {
+		t.Errorf("a live pane must stay live after follow, got scroll %d", live.scroll)
+	}
+}
+
+// scrollTo and scrollBy must clamp at both ends: never below 0 (there is no
+// history before the start), never past sbLen (there is nothing further back
+// than the oldest line the pane has actually seen).
+func TestScrollClampsAtBothEnds(t *testing.T) {
+	p := &pane{sbLen: 50}
+
+	p.scrollTo(-10)
+	if p.scroll != 0 {
+		t.Errorf("scrollTo(-10) = %d, want 0", p.scroll)
+	}
+	p.scrollTo(1000)
+	if p.scroll != 50 {
+		t.Errorf("scrollTo(1000) = %d, want 50 (clamped to sbLen)", p.scroll)
+	}
+
+	p.scroll = 10
+	p.scrollBy(-1000)
+	if p.scroll != 0 {
+		t.Errorf("scrollBy(-1000) = %d, want 0", p.scroll)
+	}
+	p.scrollBy(1000)
+	if p.scroll != 50 {
+		t.Errorf("scrollBy(1000) = %d, want 50 (clamped to sbLen)", p.scroll)
+	}
+}
+
+// scrollModel builds a Conductor-tab model with a synthetic orchestrator pane
+// that carries history but no child. The scroll gestures are pure model
+// state — pageLines, scrollPane and scrollPaneTo never touch p.term — which
+// is exactly what lets them be exercised here, in a sandbox that cannot
+// create a pty for a real child to test against.
+func scrollModel(t *testing.T, sbLen int) tea.Model {
+	t.Helper()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	mm := m.(Model)
+	mm.tab = tabTerm
+	mm.panes = map[string]*pane{orchestratorPane: {sbLen: sbLen}}
+	return mm
+}
+
+func TestScrollKeysMoveThePaneWhenUnfocused(t *testing.T) {
+	m := scrollModel(t, 500)
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	page := m.(Model).pageLines()
+	if got := m.(Model).curPane().scroll; got != page {
+		t.Errorf("scroll after pgup = %d, want %d (one page)", got, page)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	if got := m.(Model).curPane().scroll; got != 0 {
+		t.Errorf("scroll after pgdown back = %d, want 0", got)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("g")})
+	if got := m.(Model).curPane().scroll; got != 500 {
+		t.Errorf("scroll after g = %d, want 500 (the oldest line)", got)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("G")})
+	if got := m.(Model).curPane().scroll; got != 0 {
+		t.Errorf("scroll after G = %d, want 0 (live)", got)
+	}
+}
+
+// While the child has focus every key belongs to it, including its own
+// scrollback if it runs one — yard's scroll gestures must not fire.
+func TestScrollKeysDoNothingWhileFocused(t *testing.T) {
+	// handleKey's focused branch only claims a key when the pane has a live
+	// child, and a real child needs a pty this sandbox cannot create. So
+	// this does not exercise that branch at all — it pins the guard one
+	// level up: "m.tab == tabTerm && !m.termFocus" on each scroll key. With
+	// focus set, that guard is false, the keys fall through to the
+	// list-navigation defaults, and the pane's scroll is never touched.
+	mm := scrollModel(t, 500).(Model)
+	mm.termFocus = true
+	m := tea.Model(mm)
+
+	for _, k := range []tea.KeyMsg{
+		{Type: tea.KeyPgUp}, {Type: tea.KeyPgDown},
+		{Type: tea.KeyRunes, Runes: []rune("g")},
+		{Type: tea.KeyRunes, Runes: []rune("G")},
+	} {
+		m, _ = m.Update(k)
+	}
+
+	if got := m.(Model).curPane().scroll; got != 0 {
+		t.Errorf("scroll changed to %d while focused, want untouched at 0", got)
+	}
+}
 
 // s must select the train's own pane and leave the orchestrator's child
 // running. The worktree is missing so the failure path runs instead of a real
@@ -787,6 +1397,41 @@ func TestResizeReachesEveryPane(t *testing.T) {
 		if !waitForScreen(child, wantCols) {
 			t.Errorf("pane %q never saw the new width; screen was:\n%s", key, child.Render())
 		}
+	}
+}
+
+// Bubble Tea does not de-dupe SIGWINCH: it resends a WindowSizeMsg carrying
+// whatever the tty currently reports on every signal, whether or not the
+// size actually moved. A terminal tab/focus change, an unrelated redraw, or
+// a suspend/resume can all fire a same-size message, and a same-size resize
+// must leave every pane's scroll position alone — including a pane the user
+// is not currently looking at. There is no pty in this sandbox, so p.term is
+// always nil here; that is exactly why snapLive runs unconditionally in the
+// fix, and it is what lets this test observe the decision without one.
+func TestNoOpResizeKeepsEveryPaneScrollPosition(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	mm := m.(Model)
+
+	orch := mm.ensurePane(orchestratorPane)
+	orch.scroll, orch.sbLen = 5, 10
+	train := mm.ensurePane("feat/alpha")
+	train.scroll, train.sbLen = 7, 12
+
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	if orch.scroll != 5 {
+		t.Errorf("same-size resize moved the orchestrator pane's scroll: got %d, want 5", orch.scroll)
+	}
+	if train.scroll != 7 {
+		t.Errorf("same-size resize moved the unselected train pane's scroll: got %d, want 7", train.scroll)
+	}
+
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if orch.scroll != 0 {
+		t.Errorf("genuine resize left the orchestrator pane's scroll at %d, want 0", orch.scroll)
+	}
+	if train.scroll != 0 {
+		t.Errorf("genuine resize left the unselected train pane's scroll at %d, want 0", train.scroll)
 	}
 }
 

@@ -76,6 +76,74 @@ func TestSessionMarshalJSONOmitsAttentionWhenNil(t *testing.T) {
 	}
 }
 
+// jobId is registry data, not a signal that could be impersonated (contrast
+// Attention's "-" tag), so a plain tag parsing it in on unmarshal is correct.
+// This unmarshals literal registry-shaped JSON — not a marshaled Session —
+// because the point is to prove the tag matches the key the CLI actually
+// publishes.
+func TestSessionUnmarshalReadsJobIDForBackgroundSessions(t *testing.T) {
+	raw := `{"pid":92546,"sessionId":"1d62f07b-cd2f-4b84-8a32-d0e4878da330","cwd":"/repo","kind":"bg","name":"deliver yard lanes","agent":"conductor","jobId":"1d62f07b","status":"busy"}`
+
+	var s Session
+	if err := json.Unmarshal([]byte(raw), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Kind != "bg" {
+		t.Errorf("Kind = %q, want %q", s.Kind, "bg")
+	}
+	if s.JobID != "1d62f07b" {
+		t.Errorf("JobID = %q, want %q", s.JobID, "1d62f07b")
+	}
+}
+
+// An interactive registry entry publishes no jobId key at all. Unmarshalling
+// it must leave JobID empty rather than erroring or defaulting to something
+// derived from SessionID.
+func TestSessionUnmarshalLeavesJobIDEmptyForInteractiveSessions(t *testing.T) {
+	raw := `{"pid":123,"sessionId":"sess-interactive","cwd":"/repo","kind":"interactive","status":"idle"}`
+
+	var s Session
+	if err := json.Unmarshal([]byte(raw), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.JobID != "" {
+		t.Errorf("JobID = %q, want empty for an interactive session", s.JobID)
+	}
+}
+
+// JobID marshals out under the CLI's own key so a --json consumer can reach
+// the same attach path yard's UI does, and is omitted entirely when empty —
+// the same omitempty contract ContextTokens uses, so an interactive session
+// does not read as "has a job id, it's just blank".
+func TestSessionMarshalJSONCarriesJobID(t *testing.T) {
+	s := Session{PID: 1, SessionID: "s-1", Kind: "bg", JobID: "job-1"}
+
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["jobId"] != "job-1" {
+		t.Errorf("jobId = %v, want %q: %s", decoded["jobId"], "job-1", raw)
+	}
+
+	empty := Session{PID: 1, SessionID: "s-1"}
+	raw, err = json.Marshal(empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded = nil
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := decoded["jobId"]; ok {
+		t.Errorf("jobId should be omitted entirely when empty, got %s", raw)
+	}
+}
+
 // The transcript tail scan has left LoadSessions: occupancy is handed in from
 // the slow tick instead. The second half is the load-bearing one — a real
 // transcript sits on disk where LoadContextTokens would find it, and
