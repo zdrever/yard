@@ -84,10 +84,11 @@ yard --release-key "ctrl+f"
 ### The rail
 
 A narrow column down the left of the Conductor lists the orchestrator first,
-then every train, in the same order as the Trains tab, each with a status
-glyph: a dot for a live session, a hollow dot for a viewer that has exited, a
-red dot for one waiting on you, and nothing for a train with no session at
-all.
+then every train, in the same order as the Trains tab, then — below every
+train, under a non-selectable `CREWS` header — yard's two resident crews. Every
+row carries a status glyph: a dot for a live session, a hollow dot for a
+viewer that has exited, a red dot for one waiting on you, and nothing for a
+train — or a crew that has never been started — with no session at all.
 
 `j` `k` `↑` `↓` move the rail's own cursor whenever the pane does not have
 focus. Moving onto a train with a live session lazily spawns a viewer for
@@ -103,6 +104,44 @@ a session that is already running.
 `enter` gives the selected pane focus, same as before; the release chord gives
 it back. `r` and `R` now act on whichever pane the rail has selected, not
 always the orchestrator.
+
+### Crews
+
+Below the trains, under the `CREWS` header, sit yard's two resident agents:
+`yard-crew` and `maintenance-crew`. Neither has a worktree or a lane behind
+it, so neither lazily spawns the way a train's viewer does — a crew only ever
+runs if you start it.
+
+`s` starts the selected crew as a hosted pane — `claude --agent yard-crew
+--continue` or `claude --agent maintenance-crew --continue` by default — or
+just focuses it if it is already running; a live crew is never restarted out
+from under itself. `x` stops it: the child is killed immediately, with no
+confirmation, and its pane is evicted outright rather than left behind in a
+stopped state. That eviction is the point — a stopped crew does not come back
+with `r`, because there is no pane left for `r` to restart. Starting it again
+is what `s` is for. On any row that is not a crew's, both keys decline with a
+notice instead of acting on the wrong pane.
+
+A crew started this way is a hosted pane child, exactly like the
+orchestrator: it dies the moment yard quits. That is the same trade the
+orchestrator already makes, and it is mitigated the same way — the default
+command carries `--continue`, so starting the crew again picks its
+conversation back up instead of beginning cold. yard only ever stops a crew it
+started itself: a resident you launched by hand, in your own terminal, is
+never touched, because yard only ever signals children it hosts — the same
+carve-out the Terminal tab already relies on, not a new write path.
+
+Override either resident's command the same way `--term` overrides the
+orchestrator's:
+
+```bash
+yard --yard-crew "claude --agent yard-crew --model opus"
+yard --maintenance-crew ""   # empty means "no override" -- keeps its own default
+```
+
+Unlike `--term`, an empty value here does not fall back to `$SHELL`: a crew is
+a specific identity, not an arbitrary hosted terminal, so leaving the flag
+empty just keeps that resident's own default command.
 
 ### Restarting the orchestrator
 
@@ -219,6 +258,8 @@ yard --interval 2s        # fast tick: sessions and worktrees (default 5s)
 yard --slow-interval 1m   # how often beads are re-read (default 30s)
 yard --term "$SHELL"      # what the Conductor tab runs
 yard --release-key ctrl+f # chord that leaves the Conductor tab
+yard --yard-crew "..."        # override yard-crew's command (empty keeps its default)
+yard --maintenance-crew "..." # override maintenance-crew's command (empty keeps its default)
 ```
 
 `--all-repos` discovers repos from every live session's cwd (plus the one you
@@ -235,13 +276,14 @@ repo.
 | `j` `k` `↑` `↓` | move; on the Conductor, moves the rail selection |
 | `g` `G` | top / bottom |
 | `enter` | detail for the selected row; on the Conductor, focus the selected pane |
-| `s` | open the selected train's Claude session in the Conductor |
+| `s` | open the selected train's Claude session in the Conductor; on the Conductor's rail, start the selected crew, or focus it if already running |
 | `/` | filter cars (`esc` clears) |
 | `r` | refresh now; on the Conductor, restart the selected pane |
 | `?` | help |
 | `q` | quit |
 | `ctrl+x` | take focus back from the selected pane (`--release-key`) |
 | `r` / `R` | restart the selected pane, resuming / fresh |
+| `x` | on the Conductor, stop the selected crew (kills only the child yard started) |
 
 ## Tagging beads onto lanes
 
