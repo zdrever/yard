@@ -481,6 +481,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.tab == tabLanes {
 			return m.openSession()
 		}
+		if m.tab == tabTerm {
+			return m.startCrew()
+		}
+
+	case "x":
+		if m.tab == tabTerm {
+			return m.stopCrew()
+		}
 
 	case "?":
 		m.showHelp = !m.showHelp
@@ -1230,6 +1238,8 @@ func (m Model) helpView() string {
 		{m.releaseKey, "take focus back from the selected pane"},
 		{"r", "restart the selected pane, resuming its session"},
 		{"R", "restart the selected pane with a fresh session (not an attached crew)"},
+		{"s", "start the selected crew, or focus one already running"},
+		{"x", "stop the selected crew (kills only the child yard started)"},
 		{"pgup pgdn g G", "scroll the pane's history when it is not focused"},
 	}
 	var b strings.Builder
