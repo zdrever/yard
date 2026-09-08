@@ -95,10 +95,7 @@ func main() {
 			AllRepos:      *allRepos,
 			TermCommand:   terminalCommand(*termCmd),
 			ReleaseKey:    *relKey,
-			CrewCommand: map[string][]string{
-				"yard-crew":        crewCommand(*yardCrewCmd),
-				"maintenance-crew": crewCommand(*maintenanceCrewCmd),
-			},
+			CrewCommand:   crewCommandFlags(*yardCrewCmd, *maintenanceCrewCmd),
 		}),
 		tea.WithAltScreen(),
 		// Cell motion (DECSET 1002 — button press, release, wheel, and
@@ -260,6 +257,18 @@ func terminalCommand(spec string) []string {
 // ui.Config.CrewCommand to see through to that default.
 func crewCommand(spec string) []string {
 	return strings.Fields(spec)
+}
+
+// crewCommandFlags builds ui.Config.CrewCommand from this build's
+// per-resident override flags. Its key set is pinned to ui.CrewNames() by
+// a test in main_test.go: a resident renamed or added in internal/ui's
+// registry without a matching flag here (or vice versa) fails that test
+// instead of silently discarding a flag's override at runtime.
+func crewCommandFlags(yardCrewCmd, maintenanceCrewCmd string) map[string][]string {
+	return map[string][]string{
+		"yard-crew":        crewCommand(yardCrewCmd),
+		"maintenance-crew": crewCommand(maintenanceCrewCmd),
+	}
 }
 
 func fail(err error) {
