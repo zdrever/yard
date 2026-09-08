@@ -43,6 +43,20 @@ func (c crew) defaultCommand() []string {
 	return []string{"claude", "--agent", c.name, "--continue"}
 }
 
+// CrewNames returns the name of every resident in residentCrews, in registry
+// order. It exists so main.go's per-resident flag keys (--yard-crew,
+// --maintenance-crew) can be pinned against this registry by a test rather
+// than trusting a hand-typed map literal there to keep agreeing with it — a
+// typo or a rename on either side would otherwise discard a flag's override
+// silently, with nothing failing to say so.
+func CrewNames() []string {
+	names := make([]string, len(residentCrews))
+	for i, c := range residentCrews {
+		names[i] = c.name
+	}
+	return names
+}
+
 // crewPaneKeyPrefix namespaces a crew's pane key so it can never collide with
 // orchestratorPane (the empty string) or a train's Lane.Branch. A colon is
 // enough on its own: git-check-ref-format(1) forbids one in any ref name, so

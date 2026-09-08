@@ -294,3 +294,31 @@ func TestCrewCommandEmptyMeansNoOverride(t *testing.T) {
 		t.Fatalf("crewCommand(\"\") = %v, want empty", got)
 	}
 }
+
+// TestCrewCommandFlagKeysMatchResidentCrews pins crewCommandFlags' map keys
+// against ui.CrewNames() so the two cannot silently drift: a resident renamed
+// or added in internal/ui's registry without a matching flag key here (or a
+// flag key here naming no resident) fails this test instead of quietly
+// discarding a flag's override at runtime with nothing to say so.
+func TestCrewCommandFlagKeysMatchResidentCrews(t *testing.T) {
+	got := crewCommandFlags("", "")
+
+	gotNames := make(map[string]bool, len(got))
+	for name := range got {
+		gotNames[name] = true
+	}
+
+	wantNames := make(map[string]bool)
+	for _, name := range ui.CrewNames() {
+		wantNames[name] = true
+	}
+
+	if len(gotNames) != len(wantNames) {
+		t.Fatalf("crewCommandFlags key set = %v, want exactly ui.CrewNames() = %v", got, ui.CrewNames())
+	}
+	for name := range wantNames {
+		if !gotNames[name] {
+			t.Fatalf("crewCommandFlags is missing key %q from ui.CrewNames() = %v", name, ui.CrewNames())
+		}
+	}
+}
