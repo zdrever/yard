@@ -171,8 +171,10 @@ picks up where it left off instead of starting cold. In a directory with no
 prior conversation `--continue` just starts a fresh one, so it is safe
 everywhere.
 
-Mouse input is not forwarded yet, so mouse-driven programs in the pane will
-not respond to clicks. Keyboard-driven ones are fine.
+Mouse input reaches the pane while it has focus, so mouse-driven programs in
+it respond to clicks and the wheel. yard itself does nothing with the mouse,
+and a program that never asked the terminal for mouse reporting is sent
+nothing.
 
 ## Install
 
