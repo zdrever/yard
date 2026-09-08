@@ -269,3 +269,28 @@ func TestPrintPlainCarriesNoBorderGlyphs(t *testing.T) {
 		}
 	}
 }
+
+// TestCrewCommandSplitsLikeTerminalCommand pins crewCommand's reuse of
+// terminalCommand's own strings.Fields splitting for a configured override —
+// the two must agree on how a multi-word command splits, since a crew
+// override and --term are documented as mirroring each other.
+func TestCrewCommandSplitsLikeTerminalCommand(t *testing.T) {
+	spec := "claude --agent yard-crew --model opus"
+	got := crewCommand(spec)
+	want := []string{"claude", "--agent", "yard-crew", "--model", "opus"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("crewCommand(%q) = %v, want %v", spec, got, want)
+	}
+}
+
+// TestCrewCommandEmptyMeansNoOverride is the empty-value decision this bead
+// made explicit: unlike terminalCommand, which falls back to $SHELL on an
+// empty spec, crewCommand has no shell fallback — a crew is a specific
+// identity, not an arbitrary hosted terminal, so an empty flag has to mean
+// "no override" (a zero-length slice) rather than "run a shell as this
+// crew". ui.Config.CrewCommand reads a zero-length slice as exactly that.
+func TestCrewCommandEmptyMeansNoOverride(t *testing.T) {
+	if got := crewCommand(""); len(got) != 0 {
+		t.Fatalf("crewCommand(\"\") = %v, want empty", got)
+	}
+}

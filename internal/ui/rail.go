@@ -220,9 +220,18 @@ func (m Model) railView(width int) string {
 // its own. Derived from the key in one place rather than resolved separately
 // at each site, so the rail row and the box title cannot disagree about what
 // the Conductor is showing.
+//
+// A crew's key is not its label: crewPaneKey namespaces it behind "crew:" so
+// it cannot collide with orchestratorPane or a Lane.Branch, and a raw pane
+// key of "crew:yard-crew" is not a name anyone chose to show — it would
+// title the box literally that. crewForKey undoes the namespacing back to the
+// crew's own label before this falls through to returning the key unchanged.
 func paneLabel(key string) string {
 	if key == orchestratorPane {
 		return "orchestrator"
+	}
+	if c, ok := crewForKey(key); ok {
+		return c.label
 	}
 	return key
 }

@@ -35,7 +35,15 @@ func main() {
 		slowInterval = flag.Duration("slow-interval", ui.DefaultSlowInterval, "how often the TUI re-reads beads")
 		termCmd      = flag.String("term", "claude --agent yard --continue", "command run in the Conductor tab (empty to use $SHELL)")
 		relKey       = flag.String("release-key", ui.DefaultReleaseKey, "chord that takes focus back from the Conductor tab")
-		version      = flag.Bool("version", false, "print version and exit")
+		// yardCrewCmd and maintenanceCrewCmd override one resident's command
+		// apiece — mirroring --term, but one flag per resident rather than a
+		// single repeatable --crew name=cmd: the resident set is fixed and
+		// named (see internal/ui's residentCrews), so the flags that
+		// configure it are too. Left empty, each resident keeps its own
+		// default rather than falling back to $SHELL — see crewCommand.
+		yardCrewCmd        = flag.String("yard-crew", "", "override yard-crew's command (default: claude --agent yard-crew --continue)")
+		maintenanceCrewCmd = flag.String("maintenance-crew", "", "override maintenance-crew's command (default: claude --agent maintenance-crew --continue)")
+		version            = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
 
@@ -87,6 +95,10 @@ func main() {
 			AllRepos:      *allRepos,
 			TermCommand:   terminalCommand(*termCmd),
 			ReleaseKey:    *relKey,
+			CrewCommand: map[string][]string{
+				"yard-crew":        crewCommand(*yardCrewCmd),
+				"maintenance-crew": crewCommand(*maintenanceCrewCmd),
+			},
 		}),
 		tea.WithAltScreen(),
 		// Cell motion (DECSET 1002 — button press, release, wheel, and
@@ -236,6 +248,18 @@ func terminalCommand(spec string) []string {
 		shell = "/bin/sh"
 	}
 	return []string{shell}
+}
+
+// crewCommand splits a --yard-crew / --maintenance-crew override into argv.
+// It reuses terminalCommand's strings.Fields splitting but not its
+// empty-string fallback: --term falls back to $SHELL because an unconfigured
+// Conductor pane still has to run something, but a crew is never
+// unconfigured — every resident always has its own defaultCommand
+// (claude --agent <name> --continue) to fall back to — so an empty spec here
+// means exactly "no override" and is returned as a zero-length slice for
+// ui.Config.CrewCommand to see through to that default.
+func crewCommand(spec string) []string {
+	return strings.Fields(spec)
 }
 
 func fail(err error) {

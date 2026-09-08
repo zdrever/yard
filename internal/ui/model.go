@@ -110,6 +110,14 @@ type Model struct {
 	termFocus  bool
 	releaseKey string
 
+	// crewCmd overrides a resident's defaultCommand, keyed by crew name.
+	// A name absent here, or mapped to a zero-length argv, runs that crew's
+	// default rather than falling back to $SHELL the way termCmd's own empty
+	// case does — a crew is a specific identity, not an arbitrary hosted
+	// terminal, so there is no bare-shell state for it to mean. See
+	// crewSpecFor, the one place this is read.
+	crewCmd map[string][]string
+
 	// railCur is the cursor over the Conductor's rail: 0 is the orchestrator,
 	// then every train across every railyard, in the Trains tab's own row
 	// order. It is a separate cursor from laneCur — laneCur's index space
@@ -146,6 +154,15 @@ type Config struct {
 	AllRepos      bool // show every repo a live session sits in, not just the startup one
 	TermCommand   []string
 	ReleaseKey    string
+
+	// CrewCommand overrides a resident crew's default command, keyed by the
+	// crew's name (residentCrews holds the fixed set of valid keys). main.go
+	// populates it from one flag per resident — --yard-crew,
+	// --maintenance-crew — never a generic --crew name=cmd: the residents are
+	// an explicit, fixed set (see residentCrews), so the flags that name them
+	// are too. A key missing or mapped to an empty slice falls through to
+	// that crew's own defaultCommand.
+	CrewCommand map[string][]string
 }
 
 func New(cfg Config) Model {
@@ -181,6 +198,7 @@ func New(cfg Config) Model {
 		paneCur:      orchestratorPane,
 		termCmd:      cfg.TermCommand,
 		releaseKey:   releaseKey,
+		crewCmd:      cfg.CrewCommand,
 	}
 }
 
