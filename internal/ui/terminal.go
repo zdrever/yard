@@ -442,6 +442,39 @@ func (m Model) termSize() (int, int) {
 	return w, h
 }
 
+// termTopChrome is how many rows of chrome View() draws above conductorView:
+// the tab strip's own header() line, then the blank line View() writes after
+// it. It is spelled out here, next to termSize, rather than re-derived from
+// m.height, because unlike termSize's "-4" it names a boundary — where the
+// pane starts — not a size.
+const termTopChrome = 2
+
+// paneCoords translates a mouse event's window-relative coordinates (as
+// Bubble Tea reports them, (0,0) at the terminal's own top-left) into cell
+// coordinates inside the hosted child's pane, or reports that the event
+// landed outside it.
+//
+// The pane occupies rows termTopChrome..termTopChrome+h and columns 0..w,
+// where w and h are termSize()'s own numbers — the same ones a live child was
+// actually sized to, and the same ones conductorView hands joinPanes. Column
+// 0 needs no rail-width subtraction: conductorView lays the pane as
+// joinPanes' LEFT block and the rail as its right ("rail on the right — the
+// side the user asked for", conductorView's own doc comment), so the pane
+// already starts at the window's left edge; termSize's railWidth subtraction
+// is what bounds the pane's right edge instead. A coordinate the pane's
+// bounds do not cover — on the rail, in the header, or in the footer — is
+// reported as out of bounds rather than clamped, so a click there is simply
+// dropped instead of landing on some cell it was never over.
+func (m Model) paneCoords(x, y int) (px, py int, ok bool) {
+	w, h := m.termSize()
+	py = y - termTopChrome
+	px = x
+	if px < 0 || px >= w || py < 0 || py >= h {
+		return 0, 0, false
+	}
+	return px, py, true
+}
+
 // pageLines is how far pgup and pgdn move: a screenful less one line, so a
 // page keeps one line of context rather than jumping blind.
 func (m Model) pageLines() int {

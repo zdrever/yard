@@ -376,7 +376,34 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
+
+	case tea.MouseMsg:
+		return m.handleMouse(msg)
 	}
+	return m, nil
+}
+
+// handleMouse forwards a mouse event to the focused pane's live child, and
+// drops it everywhere else. yard grows no mouse behavior of its own here — no
+// click-to-select on the rail, no wheel-scrolling a list — so every other
+// mouse event in the dashboard is simply discarded.
+func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.tab != tabTerm || !m.termFocus {
+		return m, nil
+	}
+	p := m.curPane()
+	if p == nil || p.term == nil {
+		return m, nil
+	}
+	px, py, ok := m.paneCoords(msg.X, msg.Y)
+	if !ok {
+		return m, nil
+	}
+	// A mouse event that reaches the child snaps the pane to live, mirroring
+	// what a forwarded keypress does in handleKey.
+	p.snapLive()
+	msg.X, msg.Y = px, py
+	p.term.SendMouse(term.EncodeMouse(msg))
 	return m, nil
 }
 

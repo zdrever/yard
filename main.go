@@ -89,6 +89,12 @@ func main() {
 			ReleaseKey:    *relKey,
 		}),
 		tea.WithAltScreen(),
+		// Cell motion (DECSET 1002 — button press, release, wheel, and
+		// motion while a button is held), not all motion (1003, which adds
+		// hover with no button down): yard only ever forwards a mouse event
+		// into a focused, live Terminal pane, and has no use of its own for
+		// hover tracking.
+		tea.WithMouseCellMotion(),
 	)
 	if _, err := p.Run(); err != nil {
 		fail(err)

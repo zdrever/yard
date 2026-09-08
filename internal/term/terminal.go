@@ -276,6 +276,20 @@ func (t *Terminal) Send(p []byte) error {
 	return err
 }
 
+// SendMouse delivers a mouse event to the child, the mouse counterpart to
+// Send. Unlike Send, the wire bytes are not fixed ahead of time: emu.SendMouse
+// checks which mouse-reporting mode, if any, the child has requested via
+// DECSET and encodes accordingly, writing nothing at all if the child never
+// asked. Those bytes land on the emulator's own reply pipe — the same one
+// drainReplies drains to answer cursor and colour queries — so taking t.mu
+// here is safe for the reason drainReplies' own doc comment gives: it takes
+// no lock, so it can drain that pipe while this call still holds one.
+func (t *Terminal) SendMouse(m vt.Mouse) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.emu.SendMouse(m)
+}
+
 // Exited reports whether the child has finished, and why if it failed.
 func (t *Terminal) Exited() (bool, error) {
 	t.mu.Lock()
