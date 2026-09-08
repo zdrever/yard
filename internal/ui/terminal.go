@@ -699,11 +699,21 @@ func (m Model) laneByBranch(branch string) *yard.Lane {
 // own pane, and empty for a train whose session resolves fine (that pane is
 // simply still starting).
 //
+// The crew case sits ahead of the railWhy lookup, not after it: railWhy is
+// keyed by Lane.Branch, and a crew's pane key is never a branch, so falling
+// through to that lookup for a crew would always miss and land on "no train
+// selected" — a wrong and confusing message for a pane that is not a train at
+// all and was never declined by the rail. No key hint is given here (s/x
+// belong to a later bead); this only states that the crew is not running.
+//
 // Read from the per-refresh rail state rather than resolved here: this runs on
 // every draw, and every draw runs again on every byte a hosted child emits.
 func (m Model) curPaneNotice() string {
 	if m.paneCur == orchestratorPane {
 		return ""
+	}
+	if c, ok := crewForKey(m.paneCur); ok {
+		return c.label + " is not running"
 	}
 	if why, ok := m.railWhy[m.paneCur]; ok {
 		return why

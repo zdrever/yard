@@ -2,6 +2,7 @@ package ui
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/zachdrever/yard/internal/term"
 	"github.com/zachdrever/yard/internal/yard"
 )
 
@@ -530,5 +532,260 @@ func TestRailGlyphNoSession(t *testing.T) {
 	glyph, _ := m.railGlyph(&l, "feat/x")
 	if glyph == "●" {
 		t.Errorf("glyph = %q, a train with no session should not show the live dot", glyph)
+	}
+}
+
+// The user's own placement ruling: crews go at the BOTTOM of the rail, BELOW
+// the trains, under a section header — never mixed in among the trains, and
+// never above them. This pins the line order the render produces rather than
+// just the cursor's index arithmetic, since a mistake in railView's iteration
+// (e.g. rendering the header before every train instead of after) would still
+// leave railCount and railIndexOf looking correct.
+//
+// "orchestrator" would also match the hosted pane's OWN box title, which sits
+// on the same row as the rail's first line — searching the whole line would
+// find that instead of the rail's own row. Slicing to the rail's own half of
+// each line (columns termW+3 on, per TestConductorRailRendersOnTheRight's own
+// comment on where the rail begins) is what keeps this test honest about
+// which "orchestrator" it found.
+func TestCrewsSectionRendersBelowTrainsUnderAHeader(t *testing.T) {
+	wt := t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(wt, "feat/a", "feat/b"))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	termW, _ := mm.termSize()
+	lines := strings.Split(ansi.Strip(m.View()), "\n")
+
+	railHalf := func(line string) string {
+		if len(line) <= termW+3 {
+			return ""
+		}
+		return line[termW+3:]
+	}
+	idx := func(want string) int {
+		for i, l := range lines {
+			if strings.Contains(railHalf(l), want) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	orch := idx("orchestrator")
+	a := idx("feat/a")
+	b := idx("feat/b")
+	header := idx(railHeaderLabel)
+	yc := idx("Yard crew")
+	mc := idx("Maintenance crew")
+
+	for name, i := range map[string]int{
+		"orchestrator": orch, "feat/a": a, "feat/b": b,
+		"CREWS header": header, "Yard crew": yc, "Maintenance crew": mc,
+	} {
+		if i < 0 {
+			t.Fatalf("expected a rail line carrying %q, got:\n%s", name, m.View())
+		}
+	}
+	if !(orch < a && a < b && b < header && header < yc && yc < mc) {
+		t.Errorf("rail line order wrong: orchestrator=%d feat/a=%d feat/b=%d header=%d yard-crew=%d maintenance-crew=%d, want ascending in that order",
+			orch, a, b, header, yc, mc)
+	}
+}
+
+// The cursor must skip the crews header the same way it already skips a repo
+// group header on the Lanes tab — moving down off the last train has to land
+// on the first crew rather than stalling on the header, and moving back up
+// off the first crew has to land on the last train rather than the header.
+func TestRailCursorSkipsTheCrewsHeader(t *testing.T) {
+	wt := t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(wt, "feat/a", "feat/b", "feat/c"))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX}) // release focus so j/k drive the rail
+	for range 3 {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	}
+	if mm := m.(Model); mm.railCur != 3 || mm.paneCur != "feat/c" {
+		t.Fatalf("setup: railCur=%d paneCur=%q, want 3/feat/c (the last train)", mm.railCur, mm.paneCur)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	mm := m.(Model)
+	wantYardCrew := crewPaneKey("yard-crew")
+	if mm.railCur != 5 || mm.paneCur != wantYardCrew {
+		t.Errorf("moving down off the last train should skip the header onto the first crew, got railCur=%d paneCur=%q",
+			mm.railCur, mm.paneCur)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
+	mm = m.(Model)
+	if mm.railCur != 3 || mm.paneCur != "feat/c" {
+		t.Errorf("moving up off the first crew should skip the header back onto the last train, got railCur=%d paneCur=%q",
+			mm.railCur, mm.paneCur)
+	}
+}
+
+// Selecting a crew row must never start it — starting a crew is a later
+// bead's explicit keypress, and moveRail's own lazy-spawn path must treat a
+// crew exactly like the orchestrator: something with no lane to spawn. A
+// regression here would let simply looking at a resident's row silently start
+// a long-lived `claude --agent` process the user never asked for.
+func TestMoveRailOntoACrewSpawnsNothing(t *testing.T) {
+	wt := t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(wt, "feat/a"))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
+	for range 2 { // orchestrator -> feat/a -> (skip header) -> yard-crew
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	}
+
+	mm := m.(Model)
+	crewKey := crewPaneKey("yard-crew")
+	if mm.paneCur != crewKey {
+		t.Fatalf("setup: paneCur=%q, want the yard-crew key", mm.paneCur)
+	}
+	if childOf(m, crewKey) != nil {
+		t.Error("selecting a crew row must not spawn its child")
+	}
+	if mm.paneFor(crewKey) != nil {
+		t.Error("selecting a crew row must not even allocate its pane")
+	}
+}
+
+// reapPanes deletes every pane whose key is neither the orchestrator's nor
+// still in the rail. A crew pane killed here would die five seconds after it
+// started, since every refresh calls reapPanes — the most likely mystery bug
+// this bead could introduce, since crews were not in railIndexOf's index
+// space until railEntries grew to include them. The bogus key is asserted
+// reaped in the same run so this proves reaping still works, not merely that
+// it stopped running.
+func TestReapPanesSparesCrewsButStillReapsVanishedKeys(t *testing.T) {
+	wt := t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(wt, "feat/a"))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	crewKey := crewPaneKey("yard-crew")
+	if mm.railIndexOf(crewKey) < 0 {
+		t.Fatal("a resident crew's key should always resolve to a rail index")
+	}
+
+	bogusKey := "feat/vanished"
+	mm.ensurePane(crewKey)
+	mm.ensurePane(bogusKey)
+	m = mm
+
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(wt, "feat/a"))})
+	mm = m.(Model)
+	if mm.paneFor(crewKey) == nil {
+		t.Error("reapPanes must not reap a crew's pane — its key is always in the rail")
+	}
+	if mm.paneFor(bogusKey) != nil {
+		t.Error("reapPanes should still reap a pane whose key has left the rail")
+	}
+}
+
+// A refresh must not lose the rail's identity when the selected pane is a
+// crew's, the same guarantee syncRailSelection already gives a train: the
+// rail's highlight and the pane shown must stay on the same row across a
+// refresh rather than the crew's fixed key falling through to the fallback
+// clamp meant for a vanished train.
+func TestSyncRailSelectionRoundTripsACrewKey(t *testing.T) {
+	wt := t.TempDir()
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(wt, "feat/a", "feat/b"))})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
+	for range 3 { // orchestrator -> feat/a -> feat/b -> (skip header) -> yard-crew
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	}
+	mm := m.(Model)
+	crewKey := crewPaneKey("yard-crew")
+	if mm.paneCur != crewKey {
+		t.Fatalf("setup: paneCur=%q, want the yard-crew key", mm.paneCur)
+	}
+	wantCur := mm.railCur
+
+	m, _ = m.Update(refreshedMsg{multi: multiOf(lanesFixture(wt, "feat/a", "feat/b"))})
+	mm = m.(Model)
+	if mm.railCur != wantCur {
+		t.Errorf("a refresh should leave the rail on the crew's own row, got railCur=%d want %d", mm.railCur, wantCur)
+	}
+	if mm.paneCur != crewKey {
+		t.Errorf("paneCur drifted off the crew across the refresh, got %q", mm.paneCur)
+	}
+}
+
+// railGlyph must read a crew's status from the same pane-state branch a
+// train's own live/exited/absent glyph comes from — running when its pane
+// hosts a live child, stopped when there is no pane at all. No real `claude`
+// is spawned: `cat` stands in as the hosted child, which is enough to prove
+// term.Exited() reads false while it runs.
+func TestRailGlyphCrewRunningVsStopped(t *testing.T) {
+	crewKey := crewPaneKey("yard-crew")
+
+	tm, err := term.New(exec.Command("cat"), 10, 5)
+	if err != nil {
+		t.Fatalf("starting the stand-in child: %v", err)
+	}
+	defer tm.Close()
+
+	var running Model
+	running.panes = map[string]*pane{crewKey: {term: tm}}
+	if glyph, _ := running.railGlyph(nil, crewKey); glyph != "●" {
+		t.Errorf("a crew with a live child should show the running dot, got %q", glyph)
+	}
+
+	var stopped Model
+	if glyph, _ := stopped.railGlyph(nil, crewKey); glyph == "●" {
+		t.Errorf("a crew with no pane at all should not show the running dot, got %q", glyph)
+	}
+}
+
+// The crews section must render, and the cursor must still skip its header
+// correctly, even with no trains at all — the rail then holds nothing but the
+// orchestrator, the header, and the two residents, and that is not a
+// degenerate case the skip logic gets to special-case away.
+func TestRailWithZeroTrainsStillShowsCrewsAndSkipsTheHeader(t *testing.T) {
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(&yard.Yard{Root: "/repo"})})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	mm := m.(Model)
+	if got := mm.railCount(); got != 4 {
+		t.Fatalf("railCount = %d, want 4 (orchestrator, header, two crews)", got)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+	mm = m.(Model)
+	if wantYardCrew := crewPaneKey("yard-crew"); mm.railCur != 2 || mm.paneCur != wantYardCrew {
+		t.Errorf("with no trains, j from the orchestrator should skip the header onto the first crew, got railCur=%d paneCur=%q",
+			mm.railCur, mm.paneCur)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
+	mm = m.(Model)
+	if mm.railCur != 0 || mm.paneCur != orchestratorPane {
+		t.Errorf("moving back up should return to the orchestrator, got railCur=%d paneCur=%q", mm.railCur, mm.paneCur)
 	}
 }

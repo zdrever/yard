@@ -119,11 +119,15 @@ type Model struct {
 	crewCmd map[string][]string
 
 	// railCur is the cursor over the Conductor's rail: 0 is the orchestrator,
-	// then every train across every railyard, in the Trains tab's own row
-	// order. It is a separate cursor from laneCur — laneCur's index space
-	// also carries group headers and orphan rows, which the rail has no
-	// entry for — and is resolved against the lanes fresh on every read,
-	// never against rendered rows.
+	// then every train across every railyard in the Trains tab's own row
+	// order, then — below every train, per the user's own placement ruling —
+	// a non-selectable CREWS section header and one row per resident crew.
+	// It is a separate cursor from laneCur — laneCur's index space also
+	// carries group headers and orphan rows, which the rail has no entry for
+	// — and is resolved against railEntries() fresh on every read, never
+	// against rendered rows. The header row is skipped by selectRail the same
+	// way selectLane skips a repo group header; it can never be the value
+	// this field holds.
 	railCur int
 
 	// railWhy is each train's degraded reason — empty for a train with a
@@ -720,7 +724,12 @@ func (m *Model) clampCursors() {
 	// beneath it, so clamping has to go through the same skip logic as a key.
 	m.selectLane(m.laneCur, 1)
 	m.beadCur = clampIndex(m.beadCur, len(m.visibleBeads()))
-	m.railCur = clampIndex(m.railCur, m.railCount())
+	// dir -1: a shrinking train list must fall back UP into the trains, never
+	// forward into the crews section below them — the rail's own header-skip
+	// logic (selectRail) would otherwise be free to resolve a clamp that
+	// landed past the last train onto the first resident instead, which is
+	// not what "the table got shorter" should ever mean.
+	m.selectRail(m.railCur, -1)
 }
 
 // laneRow is one row of the Lanes table. Three kinds share one cursor index
