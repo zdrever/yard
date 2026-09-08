@@ -41,8 +41,8 @@ func main() {
 		// named (see internal/ui's residentCrews), so the flags that
 		// configure it are too. Left empty, each resident keeps its own
 		// default rather than falling back to $SHELL — see crewCommand.
-		yardCrewCmd        = flag.String("yard-crew", "", "override yard-crew's command (default: claude --agent yard-crew --continue)")
-		maintenanceCrewCmd = flag.String("maintenance-crew", "", "override maintenance-crew's command (default: claude --agent maintenance-crew --continue)")
+		yardCrewCmd        = flag.String("yard-crew", "", "override yard-crew's command (empty keeps its default: claude --agent yard-crew --continue)")
+		maintenanceCrewCmd = flag.String("maintenance-crew", "", "override maintenance-crew's command (empty keeps its default: claude --agent maintenance-crew --continue)")
 		version            = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
