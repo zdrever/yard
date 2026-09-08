@@ -1,6 +1,10 @@
 package ui
 
-import "strings"
+import (
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
 
 // crew is one resident agent yard knows how to host as a Conductor pane: a
 // long-lived session that runs alongside the orchestrator rather than a
@@ -88,4 +92,45 @@ func (m Model) crewSpecFor(c crew) termSpec {
 		return termSpec{argv: argv, dir: m.dir}
 	}
 	return termSpec{argv: c.defaultCommand(), dir: m.dir}
+}
+
+// startCrew is s's entire behaviour on the Conductor tab: start the selected
+// crew if it has never been hosted, or simply focus it if it is already
+// running. Per the parent lane's ruling that s "echoes the Trains tab's open
+// the session", a live pane is never restarted here — that would throw away
+// whatever the resident was in the middle of, exactly as it would for a
+// train's own session. Selecting a row that is not a crew's is not silently
+// ignored: it sets a notice instead, the same grammar R already uses on this
+// tab to decline restarting an attached crew rather than either restarting it
+// or doing nothing — a key that appears to do nothing on the wrong row would
+// read as broken rather than as a deliberate refusal.
+func (m Model) startCrew() (tea.Model, tea.Cmd) {
+	c, ok := crewForKey(m.paneCur)
+	if !ok {
+		m.notice = paneLabel(m.paneCur) + " is not a crew"
+		return m, nil
+	}
+	if p := m.paneFor(m.paneCur); p != nil && p.term != nil {
+		m.termFocus = true
+		p.snapLive()
+		return m, nil
+	}
+	return m, m.startChildFocused(m.paneCur, m.crewSpecFor(c))
+}
+
+// stopCrew is x's entire behaviour on the Conductor tab: kill the selected
+// crew's child, immediately and without confirmation, then delete its pane
+// outright rather than leaving a stopped shell of one behind. Deleting is
+// what keeps s the only way a crew ever starts — with no pane, currentSpec
+// falls through to sessionSpecFor(nil), "no train selected", so neither r nor
+// tab entry can resurrect what x just killed. A row that is not a crew's
+// leaves every other pane alone and only sets a notice, the same as s.
+func (m Model) stopCrew() (tea.Model, tea.Cmd) {
+	if _, ok := crewForKey(m.paneCur); !ok {
+		m.notice = paneLabel(m.paneCur) + " is not a crew"
+		return m, nil
+	}
+	m.stopPane(m.paneCur)
+	delete(m.panes, m.paneCur)
+	return m, nil
 }

@@ -703,8 +703,10 @@ func (m Model) laneByBranch(branch string) *yard.Lane {
 // keyed by Lane.Branch, and a crew's pane key is never a branch, so falling
 // through to that lookup for a crew would always miss and land on "no train
 // selected" — a wrong and confusing message for a pane that is not a train at
-// all and was never declined by the rail. No key hint is given here (s/x
-// belong to a later bead); this only states that the crew is not running.
+// all and was never declined by the rail. The key hint is given inline here,
+// rather than as a second line the way the error branch in termView adds
+// "press r to retry" below it: this branch renders as termView's single
+// muted-line case, with no room budgeted for a line of its own.
 //
 // Read from the per-refresh rail state rather than resolved here: this runs on
 // every draw, and every draw runs again on every byte a hosted child emits.
@@ -713,7 +715,7 @@ func (m Model) curPaneNotice() string {
 		return ""
 	}
 	if c, ok := crewForKey(m.paneCur); ok {
-		return c.label + " is not running"
+		return c.label + " is not running · press s to start"
 	}
 	if why, ok := m.railWhy[m.paneCur]; ok {
 		return why
