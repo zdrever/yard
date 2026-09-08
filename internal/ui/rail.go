@@ -10,11 +10,19 @@ import (
 	"github.com/zachdrever/yard/internal/yard"
 )
 
-// railWidth is the fixed number of display columns the Conductor's rail
-// consumes, gutter included. termSize() subtracts it from every pane resize,
-// so the pty width a hosted child sees always matches the width it is
-// actually rendered into.
-const railWidth = 26
+// railWidth is the fixed number of display columns the Conductor's rail puts
+// INSIDE its box. It is content only: the two boxes' own left and right edges,
+// and the gap between them, are paneChrome's business, and termSize() spends
+// that once for both panes. Keeping the split's overhead in one constant is
+// what stops the Conductor's arithmetic drifting from the Cars/Trains one the
+// first time a border gains or loses a column.
+//
+// Fixed rather than proportional, unlike paneWidths: the rail is a column of
+// short branch names, and a rail that grew with the window would take columns
+// from the hosted child — the one pane whose content is not yard's to reflow.
+// termSize() subtracts it from every pane resize, so the pty width a hosted
+// child sees always matches the width it is actually rendered into.
+const railWidth = 24
 
 // railLanes is every train the rail holds, flattened across railyards in the
 // Trains tab's own row order. It walks laneRows rather than the repos slice
@@ -201,19 +209,28 @@ func (m Model) railView(width int) string {
 
 	var b strings.Builder
 	for i := start; i < end; i++ {
-		label := "orchestrator"
-		l := m.railLaneAt(i)
-		if l != nil {
-			label = l.Branch
-		}
-		b.WriteString(m.railRow(m.railKeyAt(i), label, l, i == m.railCur, width))
+		b.WriteString(m.railRow(m.railKeyAt(i), m.railLaneAt(i), i == m.railCur, width))
 	}
 	return b.String()
 }
 
+// paneLabel is the name a pane goes by: in its rail row, and in the top edge
+// of its own box. Panes are keyed by branch, so a train's key already IS its
+// label — only the orchestrator's sentinel, the empty string, needs a name of
+// its own. Derived from the key in one place rather than resolved separately
+// at each site, so the rail row and the box title cannot disagree about what
+// the Conductor is showing.
+func paneLabel(key string) string {
+	if key == orchestratorPane {
+		return "orchestrator"
+	}
+	return key
+}
+
 // railRow renders one rail entry.
-func (m Model) railRow(key, label string, l *yard.Lane, selected bool, width int) string {
+func (m Model) railRow(key string, l *yard.Lane, selected bool, width int) string {
 	glyph, style := m.railGlyph(l, key)
+	label := paneLabel(key)
 
 	cursor := "  "
 	if selected {
@@ -232,18 +249,33 @@ func (m Model) railRow(key, label string, l *yard.Lane, selected bool, width int
 // conductorView lays the terminal pane beside the rail, rail on the right —
 // the side the user asked for. It is the only place the rail renders — the
 // Conductor tab is the only place a pane is ever shown — while termSize()'s
-// own width subtraction keeps every pane's pty matching this layout even for
-// a resize that lands while the user is looking at another tab.
+// own subtractions keep every pane's pty matching this layout even for a
+// resize that lands while the user is looking at another tab.
+//
+// Each side is a closed box with its name in the top edge, the same grammar
+// the Trains and Cars tabs use. The hosted pane's name is the pane's own —
+// which train's session you are looking at is the one thing the frame could
+// not otherwise tell you, since the child paints the interior itself.
 func (m Model) conductorView() string {
-	termW, h := m.termSize() // the terminal's own column budget: joinPanes' fixed column now
+	termW, h := m.termSize() // already the box interiors: see termSize
 	term := m.termView()
-	// +2 over the raw pty height: an exited or degraded pane's notice is an
-	// extra line appended after a full screen of content, and joinPanes would
-	// otherwise clip exactly that line off, the same margin beadsView keeps
-	// for its own detail pane. The branches that render instead of a pty are
-	// a fixed few lines tall regardless of h, so the budget takes whichever is
-	// taller — otherwise a short window clips a failed start's "press r to
-	// retry" off the bottom, which is the one line that says how to recover.
-	rows := max(h+2, len(splitBlock(term)))
-	return joinPanes(term, m.railView(railWidth-2), termW, rows)
+	// The interior is the pty's own height, so the box closes on the row the
+	// body budget ends at and the bottom edge stays on screen.
+	//
+	// An exited pane's notice does NOT stretch it. That notice arrives after a
+	// full screen of content, so honouring it here would make every such frame
+	// one row taller than the window and scroll the tab strip off the top;
+	// termView fits it into h instead, spending a row of the frozen screen it
+	// annotates. The row is taken from content that has stopped changing,
+	// which is real headroom — where growing the box would have spent a row
+	// the window never had.
+	//
+	// The stretch that remains is for the branches that render INSTEAD of a
+	// pty: a failed start's error block and its "press r to retry", a few
+	// fixed lines tall regardless of h. Those only exceed h on a window too
+	// short to hold them at all — under about eleven rows — and there the
+	// frame deliberately overruns, because a reader who cannot see how to
+	// recover is worse off than one whose tab strip has scrolled away.
+	innerH := max(h, len(splitBlock(term)))
+	return boxPanes(term, m.railView(railWidth), termW, railWidth, innerH, paneLabel(m.paneCur), "Rail")
 }

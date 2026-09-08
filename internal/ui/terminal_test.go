@@ -1372,11 +1372,80 @@ func TestOpenSessionReusesALivePane(t *testing.T) {
 	}
 }
 
+// An exited child appends a notice below a screen that already fills the
+// pane, so the notice has to be paid for out of that screen rather than added
+// to it — a taller box would push the frame past the window and scroll the tab
+// strip off the top. The notice must still be there: a pane that goes quiet
+// about a dead child leaves the reader no way to know r restarts it.
+func TestConductorFrameFitsWindowWhenChildExits(t *testing.T) {
+	for _, wh := range [][2]int{{80, 24}, {100, 40}, {120, 30}} {
+		t.Run(fmt.Sprintf("%dx%d", wh[0], wh[1]), func(t *testing.T) {
+			argv := []string{"true"}
+			var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: argv})
+			m, _ = m.Update(tea.WindowSizeMsg{Width: wh[0], Height: wh[1]})
+			m, _ = m.Update(refreshedMsg{multi: multiOf(fixture())})
+			m, _ = m.Update(runeKey("3"))
+			m = hostPane(t, m, orchestratorPane, argv...)
+			defer func() { cleanup(m) }()
+
+			child := childOf(m, orchestratorPane)
+			if child == nil {
+				t.Fatal("no child hosted in the orchestrator pane")
+			}
+			if !waitFor(func() bool { exited, _ := child.Exited(); return exited }) {
+				t.Fatal("the child never exited")
+			}
+
+			out := m.View()
+			if got := len(splitBlock(out)); got >= wh[1] {
+				t.Errorf("frame is %d rows in a %d-row window; the exited notice must come out of the pane's own rows\n---\n%s",
+					got, wh[1], out)
+			}
+			if !strings.Contains(ansi.Strip(out), "[exited — press r to restart]") {
+				t.Errorf("the exited notice was clipped away\n---\n%s", out)
+			}
+		})
+	}
+}
+
+// noticeAfter spends a blank row before it scrolls: a child that exited
+// part-way down its screen has rows below the cursor that say nothing, and
+// giving one of those up costs the reader no output at all. Only a screen
+// whose every row carries something has to lose its oldest one.
+func TestNoticeAfterSpendsBlankRowsBeforeScrolling(t *testing.T) {
+	cases := []struct {
+		name   string
+		screen string
+		want   string
+	}{
+		{"a trailing blank row pays for the notice", "one\ntwo\n\n", "one\ntwo\nNOTE"},
+		{"a full screen scrolls off its oldest row", "one\ntwo\nthree", "two\nthree\nNOTE"},
+		{"a screen with room to spare is left alone", "one", "one\nNOTE"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := noticeAfter(c.screen, "NOTE", 3); got != c.want {
+				t.Errorf("noticeAfter(%q) = %q, want %q", c.screen, got, c.want)
+			}
+			if got := len(splitBlock(noticeAfter(c.screen, "NOTE", 3))); got > 3 {
+				t.Errorf("noticeAfter produced %d rows, over the pane's 3", got)
+			}
+		})
+	}
+}
+
 // A resize has to reach every pane, not just the visible one: an unselected
 // pane keeps running and would come back reflowed to a window that is gone.
 // `tput cols` asks the pty, so the answer proves the resize reached the
-// child — narrowed by the rail's fixed width, since termSize() always leaves
-// room for it beside the pane.
+// child — narrowed by the rail's fixed width and by the borders both boxes
+// are framed in, since termSize() leaves room for all of it beside the pane.
+//
+// The width is stated here from the layout's own constants rather than read
+// back from termSize(). Asking termSize() what it expects would only pin the
+// pty against whatever that function currently returns — correct or not —
+// and an arithmetic slip inside it would move the child and the expectation
+// together, silently. Spelling the subtraction out means a regression there
+// has to disagree with this line to get through.
 func TestResizeReachesEveryPane(t *testing.T) {
 	argv := []string{"sh", "-c", "sleep 0.3; tput cols"}
 	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: argv})
@@ -1387,7 +1456,7 @@ func TestResizeReachesEveryPane(t *testing.T) {
 	defer func() { cleanup(m) }()
 
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	wantCols := fmt.Sprint(100 - railWidth)
+	wantCols := fmt.Sprint(100 - paneChrome - railWidth)
 
 	for _, key := range []string{orchestratorPane, "feat/alpha"} {
 		child := childOf(m, key)

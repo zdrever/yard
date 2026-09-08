@@ -423,19 +423,40 @@ func freshCommand(argv []string) []string {
 	return out
 }
 
-// termSize is the area a hosted child renders into: the width left over once
-// the rail is drawn beside it, and the height left over once the header and
-// footer are drawn. The rail only ever renders on the Conductor tab, but this
-// runs for every resize regardless of which tab is open — a pane can be
-// resized while the user is looking at another one — so the pty width always
-// matches the rendered pane width the moment the Conductor is opened, rather
-// than reflowing on first entry.
+// termSize is the area a hosted child renders into. Both returns are the
+// INTERIOR of the pane's own box — the size the pty is given — so the border
+// the pane is framed in is already paid for here rather than by each caller.
+// The rail only ever renders on the Conductor tab, but this runs for every
+// resize regardless of which tab is open — a pane can be resized while the
+// user is looking at another one — so the pty size always matches the
+// rendered pane the moment the Conductor is opened, rather than reflowing on
+// first entry.
 func (m Model) termSize() (int, int) {
-	h := m.height - 4
+	// Seven rows the pane cannot have: the 4 of chrome around the body
+	// (header, the rule under it, and termFooter's two), paneRowChrome for the
+	// box's own top and bottom edge, and one more because View()'s frame ends
+	// in a newline — a frame that filled the window exactly would scroll the
+	// header off the top, which is how the Conductor came to be the one tab
+	// whose tab strip vanished the moment you opened it. Every other tab
+	// already renders one row short of the window for the same reason.
+	//
+	// Nothing further is held back for an exited pane's notice. Reserving a
+	// row here would cost every live session one, permanently, to leave room
+	// for a line that only appears once its child is dead; termView spends a
+	// row of the dead child's own frozen screen instead. See noticeAfter.
+	//
+	// Shrinking the pty rather than letting box() clip is the same call
+	// paneRows makes for the lists: a clip would cut content the child still
+	// believes is on screen, and a child sized to more rows than it is drawn
+	// in puts its own cursor somewhere the frame cannot show.
+	h := m.height - 4 - paneRowChrome - 1
 	if h < 1 {
 		h = 1
 	}
-	w := m.width - railWidth
+	// paneChrome is both boxes' left and right edges plus the gap between
+	// them, spent once for the pair; railWidth is the rail's own content. What
+	// is left over is this pane's.
+	w := m.width - paneChrome - railWidth
 	if w < 1 {
 		w = 1
 	}
@@ -443,10 +464,11 @@ func (m Model) termSize() (int, int) {
 }
 
 // termTopChrome is how many rows of chrome View() draws above conductorView:
-// the tab strip's own header() line, then the blank line View() writes after
-// it. It is spelled out here, next to termSize, rather than re-derived from
-// m.height, because unlike termSize's "-4" it names a boundary — where the
-// pane starts — not a size.
+// the tab strip's own header() line, then the rule hRule() draws under it. It
+// is spelled out here, next to termSize, rather than re-derived from m.height,
+// because unlike termSize's own arithmetic it names a boundary — where the
+// Conductor's body begins — not a size. The pane's box then opens on the first
+// row of that body, which is why paneCoords counts one further still.
 const termTopChrome = 2
 
 // paneCoords translates a mouse event's window-relative coordinates (as
@@ -454,21 +476,23 @@ const termTopChrome = 2
 // coordinates inside the hosted child's pane, or reports that the event
 // landed outside it.
 //
-// The pane occupies rows termTopChrome..termTopChrome+h and columns 0..w,
-// where w and h are termSize()'s own numbers — the same ones a live child was
-// actually sized to, and the same ones conductorView hands joinPanes. Column
-// 0 needs no rail-width subtraction: conductorView lays the pane as
-// joinPanes' LEFT block and the rail as its right ("rail on the right — the
-// side the user asked for", conductorView's own doc comment), so the pane
-// already starts at the window's left edge; termSize's railWidth subtraction
-// is what bounds the pane's right edge instead. A coordinate the pane's
-// bounds do not cover — on the rail, in the header, or in the footer — is
+// The pane is boxed, so its content is inset one cell from the box on every
+// side: it occupies rows termTopChrome+1..termTopChrome+1+h and columns
+// 1..1+w, where w and h are termSize()'s own numbers — the box INTERIOR a
+// live child was actually sized to, and the same pair conductorView hands
+// boxPanes. Window column 0 is the box's own left edge, not content, which is
+// where the -1 comes from; conductorView lays the pane as boxPanes' LEFT
+// block and the rail as its right ("rail on the right — the side the user
+// asked for", conductorView's own doc comment), so there is no rail width to
+// subtract on this side — termSize has already bounded the pane's right edge
+// by leaving room for it. A coordinate the pane's bounds do not cover — on
+// the box's own border, on the rail, in the header, or in the footer — is
 // reported as out of bounds rather than clamped, so a click there is simply
 // dropped instead of landing on some cell it was never over.
 func (m Model) paneCoords(x, y int) (px, py int, ok bool) {
 	w, h := m.termSize()
-	py = y - termTopChrome
-	px = x
+	py = y - termTopChrome - 1 // the box's top edge
+	px = x - 1                 // the box's left edge
 	if px < 0 || px >= w || py < 0 || py >= h {
 		return 0, 0, false
 	}
@@ -582,7 +606,8 @@ func (m Model) termView() string {
 	// untouched so the child's styling survives.
 	screen := p.term.RenderFrom(p.scroll)
 	if exited, _ := p.term.Exited(); exited {
-		return screen + "\n" + styFaint.Render("  [exited — press r to restart]")
+		_, h := m.termSize()
+		return noticeAfter(screen, styFaint.Render("  [exited — press r to restart]"), h)
 	}
 	// The cursor overlay only means anything at live position — scrolled back,
 	// the cell it would mark is no longer even on screen.
@@ -591,6 +616,31 @@ func (m Model) termView() string {
 		screen = drawCursor(screen, x, y)
 	}
 	return screen
+}
+
+// noticeAfter writes a one-line notice below a hosted child's screen and keeps
+// the pair within h rows — the interior the pane's box will be drawn to.
+//
+// The screen is already exactly h rows, being what the pty was sized to, so
+// the notice has to be paid for out of it rather than added to it. Growing the
+// box instead would push the whole frame one row taller than the window and
+// scroll the tab strip off the top; that was the state this replaced.
+//
+// A trailing blank row is spent first. A child that exited part-way down its
+// screen has left rows below the cursor that say nothing, and giving one of
+// them up costs the reader no output at all. Only when every row carries
+// something does this scroll instead, dropping from the top — which is what
+// the child's own terminal would have done to make room for one more line, and
+// costs the oldest row rather than the most recent.
+func noticeAfter(screen, notice string, h int) string {
+	lines := splitBlock(screen)
+	for len(lines) >= h && len(lines) > 0 && strings.TrimSpace(ansi.Strip(lines[len(lines)-1])) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if n := len(lines) + 1 - h; n > 0 {
+		lines = lines[min(n, len(lines)):]
+	}
+	return strings.Join(append(lines, notice), "\n")
 }
 
 // drawCursor paints a block cursor into the rendered frame.

@@ -89,23 +89,65 @@ func (m Model) lanesView() string {
 	}
 
 	if !m.splitPanes() {
-		return m.lanesList(m.width, false) + m.untaggedHint()
+		return m.lanesList(m.width, false, m.bodyHeight()) + m.untaggedHint()
 	}
 
+	// The hint is rendered before the panes are sized so its rows can be
+	// measured off the block itself rather than restated as a literal here:
+	// it is two rows today and zero when there is no backlog to point at, and
+	// a reservation counted by hand would be one edit away from disagreeing
+	// with what actually gets drawn.
+	hint := m.untaggedHint()
 	leftW, rightW := paneWidths(m.width)
-	// No vertical rule between the panes: a two-space gutter reads the same in
-	// every font, which box-drawing does not.
-	return joinPanes(
-		m.lanesList(leftW, true),
-		clipBlock(m.lanePane(rightW), rightW),
-		leftW, m.bodyHeight()+2) + m.untaggedHint()
+	listRows, innerH := m.paneRows(len(splitBlock(hint)))
+	return boxPanes(
+		m.lanesList(leftW, true, listRows),
+		// The detail pane gets innerH, not the list's budget: the budget is
+		// short by the column-header row the LIST writes inside the box, and
+		// the card has no such header of its own. Handed the smaller number it
+		// would fire "… N more" one row before the box was full, leaving the
+		// bottom row of the pane visibly empty.
+		m.lanePane(rightW, innerH),
+		leftW, rightW, innerH,
+		m.tab.String(), "Detail") + hint
+}
+
+// paneRows splits bodyHeight() into what a boxed pane may put inside its
+// border. The two returns are the row budget the pane's own content windows
+// against, and the interior height the box is drawn to.
+//
+// The budget has to shrink by the rows the box spends on its own edges.
+// Letting box() absorb the overflow instead would clip silently, and worse
+// than cosmetically: window() would go on scrolling the cursor to a row that
+// box then cut off the bottom, so the selection would vanish while still being
+// the selection.
+//
+// The interior keeps one row MORE than that budget, for the column header the
+// lists write above their rows. It rides inside the box with the rows it
+// labels, so it is interior content that the row budget does not count.
+//
+// extra is the rows the CALLER will spend around the box — a hint line under
+// it, a filter line above it. Before the panes were boxed they needed no such
+// declaration: the old layout was content-driven and normally rendered well
+// short of its ceiling, so a line tacked on afterwards was absorbed by slack
+// that happened to be there. A box pads to a fixed interior and has no slack
+// left to give, so anything drawn outside it now has to be subtracted from
+// its budget or the frame grows taller than the window — which scrolls the tab
+// strip off the top, the failure termTopChrome's own comment describes.
+//
+// It is a parameter rather than each caller adjusting the result itself so
+// that the box's row arithmetic stays in this one function; a caller only has
+// to say how much room it needs, not re-derive how the budget is built.
+func (m Model) paneRows(extra int) (budget, innerH int) {
+	budget = max(1, m.bodyHeight()-paneRowChrome-extra)
+	return budget, budget + 1
 }
 
 // lanePane resolves the selected train row and renders its detail. Both the
 // split's right-hand pane and the full-width detail go through this one
 // helper, so the two renderings cannot drift apart the moment either gains a
 // field — which is the whole point of the card being one block.
-func (m Model) lanePane(width int) string {
+func (m Model) lanePane(width, maxRows int) string {
 	if m.repos == nil && m.err != nil {
 		// Mirrors lanesView's own guard above. lanesView's split-pane call
 		// never reaches this — it already returned "could not load" before
@@ -129,7 +171,7 @@ func (m Model) lanePane(width int) string {
 	if r.orphan >= 0 {
 		return orphanDetailView(y.Orphans[r.orphan])
 	}
-	return m.trainCard(y.Lanes[r.lane], y, width)
+	return m.trainCard(y.Lanes[r.lane], y, width, maxRows)
 }
 
 // untaggedHint points at the backlog the Cars tab browses, totalled across
@@ -154,7 +196,11 @@ func (m Model) untaggedHint() string {
 // splitPanes() decision, made once by the caller and passed in, so the layout
 // depends on the pane it was handed rather than on the terminal it happens to
 // be running in.
-func (m Model) lanesList(width int, wide bool) string {
+// maxRows is the number of train rows the list may show. It is passed in
+// rather than read off bodyHeight() here because a boxed pane has fewer rows
+// to give than the body does — the border takes two — and window() must
+// scroll against the budget that will actually be rendered.
+func (m Model) lanesList(width int, wide bool, maxRows int) string {
 	// When a card sits beside this list the SESSION column is dropped — the
 	// same call beadsList makes for its TRAIN column. The card names the
 	// session in full and carries the "+N more" marker, so spending scarce
@@ -207,7 +253,7 @@ func (m Model) lanesList(width int, wide bool) string {
 	b.WriteString("  " + styHeader.Render(strings.Join(head, LaneGap)) + "\n")
 
 	rows := m.laneRows()
-	start, end := window(m.laneCur, len(rows), m.bodyHeight())
+	start, end := window(m.laneCur, len(rows), maxRows)
 	for i := start; i < end; i++ {
 		r := rows[i]
 		y := m.repos[r.repo]
@@ -404,7 +450,7 @@ func OrphanStatus(s yard.Session) string {
 // one line's value and leaves the rest of the card intact. A train with no
 // session, a worktree gone from disk, gh unavailable, an unreadable transcript
 // — none of them may collapse the card or error the dashboard.
-func (m Model) trainCard(l yard.Lane, y *yard.Yard, width int) string {
+func (m Model) trainCard(l yard.Lane, y *yard.Yard, width, maxRows int) string {
 	var b strings.Builder
 
 	b.WriteString("  " + styTitle.Render(Truncate(l.Branch, max(10, width-4))) + "\n\n")
@@ -444,15 +490,27 @@ func (m Model) trainCard(l yard.Lane, y *yard.Yard, width int) string {
 	}
 
 	// The budget is the rows actually left below the fields, not the number of
-	// beads: a train pulling forty cars must not push its own header out of a
-	// joinPanes row clip. Computed rather than a const because the railyard
+	// beads: a train pulling forty cars must not push its own header out of
+	// the pane's row clip. Computed rather than a const because the railyard
 	// field above adds a row when it is present, and a card that forgot it
-	// would clip one car too many.
+	// would clip one car too many. maxRows comes from the caller for the same
+	// reason the lists' does — in a boxed pane it is smaller than bodyHeight(),
+	// and the "… N more" marker has to fire on the rows this card will really
+	// get rather than on the rows the body would have had.
 	chrome := 12 // title, blank, seven fields, attention, blank, CARS
 	if railyard {
 		chrome++
 	}
-	limit := max(1, m.bodyHeight()-chrome)
+	limit := max(1, maxRows-chrome)
+	// The "… N more" marker is a row of the card like any other, so it is paid
+	// for out of the car list's own budget rather than added on top of it.
+	// Without this maxRows is not a ceiling at all — a truncating card renders
+	// maxRows+1 rows — and in a boxed pane that extra row is the marker
+	// itself, clipped off by the box: the card would hide cars while losing
+	// the one line that says it had.
+	if len(l.Beads) > limit {
+		limit = max(1, limit-1)
+	}
 	titleW := max(10, width-29)
 	for i, bd := range l.Beads {
 		if i >= limit {
@@ -482,9 +540,9 @@ const fieldIndent = 2 + 10 + 1
 // Neither is what "unknown" means.
 //
 // A value that does not fit is truncated with a visible marker rather than
-// left for the outer clipBlock/joinPanes to cut silently — truncANSI's empty
-// tail is invisible, and a reader who sees "changes req" with no marker has
-// no way to know it used to say more.
+// left for the pane's own box to cut silently — truncANSI's empty tail is
+// invisible, and a reader who sees "changes req" with no marker has no way
+// to know it used to say more.
 //
 // The emptiness check strips ANSI escapes before testing. Callers may hand in
 // a value that has already been through lipgloss (e.g. a styled empty PR or
@@ -599,9 +657,15 @@ func (m Model) beadsView() string {
 	rows := m.visibleBeads()
 	var b strings.Builder
 
+	// Built before the panes are sized, for the same reason lanesView builds
+	// its hint first: the split branch below has to subtract however many rows
+	// this line really occupies from the box's budget, and measuring the block
+	// is what keeps the two from drifting.
+	filter := ""
 	if m.filtering || m.filter.Value() != "" {
-		b.WriteString("  " + m.filter.View() + "\n")
+		filter = "  " + m.filter.View() + "\n"
 	}
+	b.WriteString(filter)
 	if len(rows) == 0 {
 		if m.repos == nil && m.err != nil {
 			// Same first-refresh-failure case as lanesView: an empty tree
@@ -615,7 +679,7 @@ func (m Model) beadsView() string {
 	}
 
 	if !m.splitPanes() {
-		b.WriteString(m.beadsList(m.width, false))
+		b.WriteString(m.beadsList(m.width, false, m.bodyHeight()))
 		return b.String()
 	}
 
@@ -624,12 +688,14 @@ func (m Model) beadsView() string {
 		cur = 0
 	}
 	leftW, rightW := paneWidths(m.width)
-	// No vertical rule between the panes: a two-space gutter reads the same in
-	// every font, which box-drawing does not.
-	b.WriteString(joinPanes(
-		m.beadsList(leftW, true),
-		clipBlock(m.beadDetail(rows[cur], rightW), rightW),
-		leftW, m.bodyHeight()+2))
+	listRows, innerH := m.paneRows(len(splitBlock(filter)))
+	b.WriteString(boxPanes(
+		m.beadsList(leftW, true, listRows),
+		// innerH rather than the list's budget — see lanesView's own call for
+		// why the detail pane is the taller of the two.
+		m.beadDetail(rows[cur], rightW, innerH),
+		leftW, rightW, innerH,
+		m.tab.String(), "Detail"))
 	return b.String()
 }
 
@@ -681,7 +747,9 @@ func ancestorMarker(ancestor string, titleW int) string {
 // splitPanes() decision, made once by the caller and passed in, so the layout
 // depends on the pane it was handed rather than on the terminal it happens to
 // be running in.
-func (m Model) beadsList(width int, wide bool) string {
+// maxRows is the number of car rows the list may show, passed in for the same
+// reason lanesList's is: a boxed pane has two fewer rows than the body.
+func (m Model) beadsList(width int, wide bool, maxRows int) string {
 	rows := m.visibleBeads()
 	var b strings.Builder
 
@@ -719,7 +787,7 @@ func (m Model) beadsList(width int, wide bool) string {
 			"PRI", "ID", repoHead, "TITLE")) + "\n")
 	}
 
-	start, end := window(m.beadCur, len(rows), m.bodyHeight())
+	start, end := window(m.beadCur, len(rows), maxRows)
 	for i := start; i < end; i++ {
 		r := rows[i]
 
@@ -783,7 +851,7 @@ func (m Model) detailView() string {
 		// The same block the side pane renders, just handed the whole
 		// terminal. Two divergent renderings of one train's detail would drift
 		// apart the moment either gained a field.
-		return m.lanePane(m.width)
+		return m.lanePane(m.width, m.bodyHeight())
 	}
 
 	rows := m.visibleBeads()
@@ -796,12 +864,14 @@ func (m Model) detailView() string {
 		}
 		return styMuted.Render("  nothing selected\n")
 	}
-	return m.beadDetail(rows[m.beadCur], m.width)
+	return m.beadDetail(rows[m.beadCur], m.width, m.bodyHeight())
 }
 
 // beadDetail renders one bead into a given width. It is the same block whether
-// it fills the terminal or sits in the right-hand pane.
-func (m Model) beadDetail(r beadRow, width int) string {
+// it fills the terminal or sits in the right-hand pane — maxRows is what tells
+// the two apart, since a boxed pane spends two rows on its border that the
+// full-width rendering keeps for content.
+func (m Model) beadDetail(r beadRow, width, maxRows int) string {
 	var b strings.Builder
 
 	b.WriteString("  " + styAccent.Render(r.ID) + "  " + styTitle.Render(r.Title) + "\n\n")
@@ -841,26 +911,38 @@ func (m Model) beadDetail(r beadRow, width int) string {
 		// The budget is rendered rows, not source lines: soft-wrapping a
 		// long line spends more than one row of it, and the truncation hint
 		// must fire once the rows run out, not once the source lines do.
-		// Clamped to at least one row: on short terminals bodyHeight()-10
-		// goes non-positive, which must still truncate rather than disable
-		// the guard and render the whole description.
-		limit := max(1, m.bodyHeight()-10)
+		// Clamped to at least one row: on short terminals maxRows-10 goes
+		// non-positive, which must still truncate rather than disable the
+		// guard and render the whole description.
+		limit := max(1, maxRows-10)
 		innerW := max(20, width-4)
-		n := 0
+		var rows []string
 		truncated := false
 	outer:
 		for _, line := range strings.Split(desc, "\n") {
 			for _, wrapped := range wrapLine(line, innerW) {
-				if n >= limit {
+				if len(rows) >= limit {
 					truncated = true
 					break outer
 				}
-				// wrapLine breaks on spaces, so an unbreakable token can
-				// still come back longer than the pane; fit it too rather
-				// than letting it overflow the column.
-				b.WriteString("  " + styMuted.Render(Truncate(wrapped, innerW)) + "\n")
-				n++
+				rows = append(rows, wrapped)
 			}
+		}
+		// The hint is a rendered row too, so it comes out of the description's
+		// budget rather than being appended past it — otherwise maxRows is not
+		// a ceiling, and in a boxed pane the row that overruns is the hint,
+		// which the box then clips. Rows are collected rather than written as
+		// they are wrapped only so this decision can be made once the count is
+		// known; the wrapping still stops at the limit rather than working
+		// through a long description it will not show.
+		if truncated && len(rows) > 0 {
+			rows = rows[:len(rows)-1]
+		}
+		for _, wrapped := range rows {
+			// wrapLine breaks on spaces, so an unbreakable token can still
+			// come back longer than the pane; fit it too rather than letting
+			// it overflow the column.
+			b.WriteString("  " + styMuted.Render(Truncate(wrapped, innerW)) + "\n")
 		}
 		if truncated {
 			b.WriteString(styFaint.Render("  … truncated — bd show "+r.ID) + "\n")

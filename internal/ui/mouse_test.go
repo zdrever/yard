@@ -10,12 +10,26 @@ import (
 // chrome View() draws above conductorView, rather than against numbers
 // restated here — a regression in either would otherwise have to break this
 // test and the render tests differently to go unnoticed.
+//
+// The pane is boxed, so its content is inset one cell on every side: the
+// border rows and columns are part of the frame, not of the child, and a
+// click on one must be dropped rather than folded onto the nearest cell.
+// That inset is the whole reason this test moved when the Conductor gained
+// its box, and the border cases below are what pin it.
 func TestPaneCoords(t *testing.T) {
 	m := Model{width: 80, height: 24}
-	w, h := m.termSize() // 54, 20 at this size — asserted so the rest of the
-	if w != 54 || h != 20 {
-		t.Fatalf("termSize() = (%d, %d), want (54, 20); the bounds below assume this", w, h)
+	// The box interior at this size: 80 columns less paneChrome and the rail's
+	// own, 24 rows less View()'s chrome, the box's top and bottom edge, and the
+	// row termSize keeps so the frame does not scroll the header off.
+	w, h := m.termSize()
+	if w != 51 || h != 17 {
+		t.Fatalf("termSize() = (%d, %d), want (51, 17); the bounds below assume this", w, h)
 	}
+
+	// The first row and column of the child's own content, one cell in from
+	// the box's top-left corner.
+	const originX = 1
+	originY := termTopChrome + 1
 
 	cases := []struct {
 		name   string
@@ -24,14 +38,18 @@ func TestPaneCoords(t *testing.T) {
 		wantPY int
 		wantOK bool
 	}{
-		{"top-left corner of the pane", 0, termTopChrome, 0, 0, true},
-		{"bottom-right corner of the pane", w - 1, termTopChrome + h - 1, w - 1, h - 1, true},
-		{"interior point", 10, termTopChrome + 3, 10, 3, true},
-		{"on the rail, one column past the pane", w, termTopChrome, 0, 0, false},
+		{"top-left cell of the pane's content", originX, originY, 0, 0, true},
+		{"bottom-right cell of the pane's content", originX + w - 1, originY + h - 1, w - 1, h - 1, true},
+		{"interior point", originX + 10, originY + 3, 10, 3, true},
+		{"the box's own left edge", 0, originY, 0, 0, false},
+		{"the box's own right edge", originX + w, originY, 0, 0, false},
+		{"the box's own top edge", originX, termTopChrome, 0, 0, false},
+		{"the box's own bottom edge", originX, originY + h, 0, 0, false},
+		{"on the rail, past the gap between the boxes", originX + w + 2, originY, 0, 0, false},
 		{"in the header, above the pane", 0, 0, 0, 0, false},
-		{"in the blank line between header and pane", 0, 1, 0, 0, false},
-		{"in the footer, below the pane", 0, termTopChrome + h, 0, 0, false},
-		{"negative x", -1, termTopChrome, 0, 0, false},
+		{"on the rule between header and body", 0, 1, 0, 0, false},
+		{"in the footer, below the pane", 0, originY + h + 1, 0, 0, false},
+		{"negative x", -1, originY, 0, 0, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -46,8 +64,9 @@ func TestPaneCoords(t *testing.T) {
 	}
 }
 
-// termModel opens the Terminal tab at 80x24, so w=54 and h=20 (asserted in
-// TestPaneCoords). (10, 5) is comfortably inside the pane at that size.
+// termModel opens the Terminal tab at 80x24, so w=51 and h=17 (asserted in
+// TestPaneCoords). (10, 5) is comfortably inside the pane's content at that
+// size — past the box's left and top edge, and well short of the far ones.
 const (
 	inPaneX = 10
 	inPaneY = 5
@@ -117,11 +136,14 @@ func TestMouseDroppedOutsidePaneBounds(t *testing.T) {
 	p := m.(Model).curPane()
 	p.scroll = 5
 
+	// The content spans columns 1..w, so w+1 is the box's own right edge: the
+	// first column past the child, and the nearest one that must still be
+	// dropped rather than clamped onto the last cell of every row.
 	w, _ := m.(Model).termSize()
-	m, _ = m.Update(press(w, inPaneY)) // one column into the rail
+	m, _ = m.Update(press(w+1, inPaneY))
 
 	if got := m.(Model).curPane().scroll; got != 5 {
-		t.Errorf("a click on the rail must not reach the hosted child, scroll changed to %d", got)
+		t.Errorf("a click on the pane's own border must not reach the hosted child, scroll changed to %d", got)
 	}
 }
 

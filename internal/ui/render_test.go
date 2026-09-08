@@ -1361,13 +1361,90 @@ func TestResizeWidenThenNarrowWithNoEnterDropsStaleDetail(t *testing.T) {
 	})
 }
 
+// frameRows is how many rows a rendered frame occupies on screen.
+func frameRows(view string) int { return len(splitBlock(view)) }
+
+// A frame must stay at least one row short of the window. Bubble Tea redraws
+// the whole thing every tick, so one row too many scrolls the tab strip off
+// the top and it does not come back — the failure termSize()'s own comment
+// describes, and the reason every tab renders short by one.
+//
+// The boxed panes are what put this at risk. A box pads to a fixed interior
+// where the layout it replaced was content-driven and normally rendered well
+// under its ceiling, so anything drawn OUTSIDE the box — the untagged hint
+// below it, the filter line above it — used to be absorbed by slack that is
+// no longer there. Each case below is a frame that overflowed once the panes
+// were boxed, at sizes an ordinary terminal actually is.
+func TestSplitFramesFitTheWindow(t *testing.T) {
+	sizes := [][2]int{{100, 40}, {120, 30}, {100, 24}, {160, 50}}
+	cases := []struct {
+		name string
+		keys []tea.KeyMsg
+	}{
+		// The fixture carries an untagged car, so the hint renders under the
+		// boxes and costs the two rows paneRows has to reserve.
+		{"trains, untagged hint below the panes", nil},
+		{"cars", []tea.KeyMsg{runeKey("2")}},
+		// "/" opens the filter, which prepends a line ABOVE the boxes.
+		{"cars, filter line above the panes", []tea.KeyMsg{runeKey("2"), runeKey("/")}},
+		{"cars, filter carrying a value", []tea.KeyMsg{runeKey("2"), runeKey("/"), runeKey("fan")}},
+	}
+	for _, c := range cases {
+		for _, wh := range sizes {
+			t.Run(fmt.Sprintf("%s at %dx%d", c.name, wh[0], wh[1]), func(t *testing.T) {
+				out := renderAt(t, wh[0], wh[1], c.keys...)
+				if got := frameRows(out); got >= wh[1] {
+					t.Errorf("frame is %d rows in a %d-row window; it must stay a row short or the tab strip scrolls away\n---\n%s",
+						got, wh[1], out)
+				}
+			})
+		}
+	}
+}
+
+// The detail pane has no column-header row of its own, so its box interior is
+// one row taller than the list's budget — and its truncation marker has to
+// fire on the row the box actually ends at. Firing early leaves the bottom of
+// the pane visibly blank; firing late puts the marker on a row the box clips,
+// which hides cars while losing the only line that says so.
+func TestDetailPaneFillsItsBox(t *testing.T) {
+	y := fixture()
+	for i := range 40 {
+		y.Lanes[0].Beads = append(y.Lanes[0].Beads, yard.Bead{
+			ID: fmt.Sprintf("conduit-tms-%03d", i), Title: fmt.Sprintf("Car number %d", i), Priority: 2,
+		})
+	}
+
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+	out := m.View()
+
+	lines := splitBlock(ansi.Strip(out))
+	// The pane's last interior row is the one directly above the box's bottom
+	// edge, found by the corner glyph rather than by counting rows here.
+	bottom := -1
+	for i, l := range lines {
+		if strings.Contains(l, string(paneRule.BottomRight)) {
+			bottom = i
+		}
+	}
+	if bottom < 1 {
+		t.Fatalf("no bottom edge in the frame\n---\n%s", out)
+	}
+	if last := lines[bottom-1]; !strings.Contains(last, "… ") {
+		t.Errorf("the pane's last interior row is %q, want the \"… N more\" marker: "+
+			"the card must fill its box, not stop a row short of it\n---\n%s", last, out)
+	}
+}
+
 func TestPaneWidthsFitTheirTotal(t *testing.T) {
 	for _, total := range []int{splitWidth, 120, 200} {
 		left, right := paneWidths(total)
 		if left < 40 || right < 30 {
 			t.Errorf("paneWidths(%d) = %d/%d, below the floors", total, left, right)
 		}
-		if left+right+2 > total {
+		if left+right+paneChrome > total {
 			t.Errorf("paneWidths(%d) = %d/%d, wider than the terminal", total, left, right)
 		}
 	}
@@ -1385,7 +1462,7 @@ func TestPaneWidthsNonNegativeBelowSplit(t *testing.T) {
 		if left < 0 || right < 0 {
 			t.Errorf("paneWidths(%d) = %d/%d, negative", total, left, right)
 		}
-		if total >= 2 && left+right+2 > total {
+		if total >= paneChrome && left+right+paneChrome > total {
 			t.Errorf("paneWidths(%d) = %d/%d, wider than the terminal", total, left, right)
 		}
 	}
@@ -1461,14 +1538,168 @@ func TestCardFieldTreatsAStyledEmptyValueAsUnavailable(t *testing.T) {
 	}
 }
 
-// The left pane's cut is marked, not silent: a clipped line that stops dead
-// mid-word reads as the whole value, which is how a truncated bead title got
-// mistaken for a short one.
-func TestJoinPanesClipsAndPads(t *testing.T) {
-	out := joinPanes("aaaaaaaa\nbb\n", "R1\n", 4, 10)
-	want := "aaa>  R1\nbb\n"
-	if out != want {
-		t.Errorf("joinPanes = %q, want %q", out, want)
+// Each pane is a closed box with its name set into the top edge, not a pair of
+// blocks with a rule between them — and, like the divider it replaced, the box
+// appears only once the pane splits and is gone below the threshold. Both Cars
+// and Trains go through boxPanes, so both are checked.
+func TestPaneBoxesAppearOnlyWhenSplit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		keys  []tea.KeyMsg
+		title string
+	}{
+		{"lanes", nil, "Trains"},
+		{"beads", []tea.KeyMsg{runeKey("2")}, "Cars"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wide := renderAt(t, 120, 40, tc.keys...)
+			// The list box is named for its tab, the detail box for what it
+			// holds. A left-flush title one rule character in from the corner
+			// is the shape this asserts, not merely that the name appears.
+			for _, want := range []string{"╭─ " + tc.title + " ─", "╭─ Detail ─", "╰", "│"} {
+				if !strings.Contains(wide, want) {
+					t.Errorf("split %s view is missing %q\n---\n%s", tc.name, want, wide)
+				}
+			}
+
+			narrow := renderAt(t, 90, 40, tc.keys...)
+			for _, glyph := range []string{"╭", "╮", "╰", "╯", "│"} {
+				if strings.Contains(narrow, glyph) {
+					t.Errorf("%s view below split width must not draw a box, found %q\n---\n%s",
+						tc.name, glyph, narrow)
+				}
+			}
+		})
+	}
+}
+
+// box's own geometry, away from a whole rendered frame: exact glyphs, exact
+// dimensions, and the two cases where content and frame disagree about size.
+func TestBoxGeometry(t *testing.T) {
+	t.Run("title set into the top edge", func(t *testing.T) {
+		// The shape the preview pinned: one rule character, then the name
+		// with a space each side, then rule out to the corner.
+		got := box("ab\n", 8, 1, "Cars")
+		want := "╭─ Cars ─╮\n│ab      │\n╰────────╯\n"
+		if got != want {
+			t.Errorf("box = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("a title that does not fit is dropped, not cut", func(t *testing.T) {
+		// One column short of the name plus its rule and spaces. A cut title
+		// would read as a different pane's name, so the edge goes plain.
+		got := box("", 6, 1, "Cars")
+		if want := "╭──────╮\n│      │\n╰──────╯\n"; got != want {
+			t.Errorf("box = %q, want %q", got, want)
+		}
+		// One column more and it fits, so the boundary is where it is because
+		// of the geometry and not because titles were disabled at this size.
+		if got := box("", 7, 1, "Cars"); !strings.Contains(got, "╭─ Cars ╮") {
+			t.Errorf("box at the exact fitting width = %q, want the title set in", got)
+		}
+	})
+
+	t.Run("content taller than the box is clipped", func(t *testing.T) {
+		got := box("1\n2\n3\n4\n", 3, 2, "")
+		if want := "╭───╮\n│1  │\n│2  │\n╰───╯\n"; got != want {
+			t.Errorf("box = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("content shorter than the box is padded", func(t *testing.T) {
+		// Blank rows are rendered out to the full width rather than left
+		// ragged: the right-hand border has to land in the same column on
+		// every row, including the rows with nothing in them.
+		got := box("x\n", 3, 3, "")
+		if want := "╭───╮\n│x  │\n│   │\n│   │\n╰───╯\n"; got != want {
+			t.Errorf("box = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("an over-wide line is cut with a marker", func(t *testing.T) {
+		if got := box("aaaaaa\n", 4, 1, ""); !strings.Contains(got, "│aaa>│") {
+			t.Errorf("box = %q, want the over-wide line cut with a visible marker", got)
+		}
+	})
+
+	t.Run("degenerate dimensions do not panic", func(t *testing.T) {
+		for _, d := range [][2]int{{0, 3}, {3, 0}, {-1, -1}} {
+			if got := box("x\n", d[0], d[1], "T"); got != "" {
+				t.Errorf("box(innerW=%d, innerH=%d) = %q, want nothing", d[0], d[1], got)
+			}
+		}
+	})
+}
+
+// The two panes are boxed independently with a gap between them, not joined on
+// a shared edge: one border doing duty as two panes' walls reads as a single
+// table with a column rule, which is the shape the split is explicitly not.
+func TestBoxPanesGapsRatherThanSharesAnEdge(t *testing.T) {
+	got := boxPanes("aaaaaaaa\nbb\n", "R1\n", 4, 2, 2, "L", "R")
+	want := "╭─ L ╮ ╭──╮\n" +
+		"│aaa>│ │R1│\n" +
+		"│bb  │ │  │\n" +
+		"╰────╯ ╰──╯\n"
+	if got != want {
+		t.Errorf("boxPanes = %q, want %q", got, want)
+	}
+}
+
+// hRule draws the border between the header and the body at exactly the
+// widths TestHeaderFitsWidthBudget already exercises, so the two share
+// evidence that the header's own width policy and the new rule agree on
+// what "fits" means.
+func TestHRuleFitsWidthBudget(t *testing.T) {
+	for _, width := range []int{60, 70, 80, 100, 120} {
+		var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second, AllRepos: true})
+		m, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: 40})
+		m, _ = m.Update(refreshedMsg{multi: multiOf(fixture(), otherRepoFixture())})
+
+		view := m.View()
+		lines := strings.Split(view, "\n")
+		if len(lines) < 2 {
+			t.Fatalf("width %d: view has no second line: %q", width, view)
+		}
+		rule := lines[1]
+		if w := ansi.StringWidth(rule); w != width {
+			t.Errorf("width %d: rule line %q is %d columns wide, want %d", width, rule, w, width)
+		}
+		if strings.ReplaceAll(rule, paneRule.Top, "") != "" {
+			t.Errorf("width %d: rule line %q contains something other than the rule glyph", width, rule)
+		}
+	}
+}
+
+// hRule must still emit the header/body separator row at width<=0 rather
+// than dropping it — reachable in practice when a refresh error arrives
+// before the first WindowSizeMsg, so m.width is still its zero value. Before
+// the pane-border work, both call sites emitted an unconditional blank line
+// regardless of width; a bare "" here silently loses that row and runs the
+// header and body together.
+func TestHRuleAtZeroWidthStillEmitsASeparator(t *testing.T) {
+	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
+	m, _ = m.Update(refreshedMsg{err: errBoom{}})
+
+	out := m.View()
+	lines := strings.Split(out, "\n")
+	if len(lines) < 3 {
+		t.Fatalf("view has too few lines to carry a separator\n---\n%s", out)
+	}
+	if lines[1] != "" {
+		t.Errorf("line after the header should be a blank separator, got %q\n---\n%s", lines[1], out)
+	}
+}
+
+// hRule itself, directly: width<=0 (both zero and negative) must return a
+// bare newline, not an empty string, so callers that used to unconditionally
+// emit a blank-line separator keep doing so.
+func TestHRuleReturnsBlankLineAtNonPositiveWidth(t *testing.T) {
+	for _, width := range []int{0, -1, -20} {
+		m := Model{width: width}
+		if got := m.hRule(); got != "\n" {
+			t.Errorf("hRule() at width %d = %q, want %q", width, got, "\n")
+		}
 	}
 }
 
@@ -1656,24 +1887,12 @@ func TestHeaderShowsCurrentOrderAndKey(t *testing.T) {
 // user had selected — and swapping the split pane's detail out from under
 // them.
 func TestReorderKeepsCursorOnTheSameBead(t *testing.T) {
-	cursorLine := func(out string) string {
-		for _, l := range strings.Split(out, "\n") {
-			// HasPrefix, not Contains: the cursor mark is ASCII now, so a
-			// row whose title happened to contain "> " would otherwise
-			// answer for the selected one.
-			if strings.HasPrefix(ansi.Strip(l), cursorMark) {
-				return l
-			}
-		}
-		return ""
-	}
-
-	before := cursorLine(render(t, "2"))
+	before := cursorLine(t, render(t, "2"))
 	if !strings.Contains(before, "conduit-tms-ohxu") {
 		t.Fatalf("expected the default priority order to select ohxu first, got %q", before)
 	}
 
-	after := cursorLine(render(t, "2", "o"))
+	after := cursorLine(t, render(t, "2", "o"))
 	if !strings.Contains(after, "conduit-tms-ohxu") {
 		t.Errorf("reordering should keep the cursor on the same bead, got %q", after)
 	}
@@ -1784,11 +2003,12 @@ func TestFilterMatchingNothingIsSafe(t *testing.T) {
 // cursorLine returns the row carrying the cursor mark ("> "), or "" if none
 // does. HasPrefix, not Contains: the cursor mark is ASCII now, so a row
 // whose title happened to contain "> " would otherwise answer for the
-// selected one.
+// selected one. The pane's own left border is stripped first — split rows
+// begin at the border, and the mark is still the first thing INSIDE the box.
 func cursorLine(t *testing.T, out string) string {
 	t.Helper()
 	for _, l := range strings.Split(out, "\n") {
-		if strings.HasPrefix(ansi.Strip(l), cursorMark) {
+		if strings.HasPrefix(strings.TrimPrefix(ansi.Strip(l), paneRule.Left), cursorMark) {
 			return l
 		}
 	}
@@ -1876,9 +2096,10 @@ func TestLongDescriptionLinesSoftWrapInsteadOfTruncating(t *testing.T) {
 // terminal 16 rows or shorter that budget goes non-positive, the guard never
 // fires, and the whole description renders — scrolling the tab bar and
 // header off the top of the frame. 80x14 on the Cars tab with enter pressed
-// is the measured reproduction: below the 100-column split threshold, so
-// joinPanes' row clip does not apply and only beadDetail's own clamp can
-// save it. The fix clamps the budget to max(1, m.bodyHeight()-10).
+// is the measured reproduction: below the 100-column split threshold no pane
+// box is drawn at all, so there is no outer row clip to fall back on and only
+// beadDetail's own clamp can save it. The fix clamps the budget to
+// max(1, m.bodyHeight()-10).
 func TestBeadDetailFitsHeightBudgetOnShortTerminals(t *testing.T) {
 	var lines []string
 	for i := 1; i <= 40; i++ {
@@ -1997,8 +2218,9 @@ func TestTrainCardDegradesFieldByField(t *testing.T) {
 	y := cardFixture()
 	var m tea.Model = New(Config{Dir: "/repo", Interval: time.Second})
 	// Wide enough that the right pane fits the longest field value intact:
-	// clipBlock trims a card line to its pane, which is right, but it would
-	// make these assertions about pane width rather than about the card.
+	// the pane's own box trims a card line to its width, which is right, but
+	// it would make these assertions about pane width rather than about the
+	// card.
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 40})
 	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
 
@@ -2146,7 +2368,7 @@ func TestCardLineBuildersDegradeWithoutPanicking(t *testing.T) {
 }
 
 // A field value too wide for the card must be truncated with a visible
-// marker rather than left for clipBlock/joinPanes to cut silently, and a
+// marker rather than left for the pane's own box to cut silently, and a
 // value that already fits must be left completely alone.
 func TestTrainCardMarksTruncatedFieldValues(t *testing.T) {
 	y := cardFixture()
@@ -2158,7 +2380,8 @@ func TestTrainCardMarksTruncatedFieldValues(t *testing.T) {
 	// ("#42 · open · draft · changes requested · checks failing", far wider)
 	// overrun the field and must be cut — but wide enough that "head"'s
 	// 8-column shortened SHA fits untouched.
-	out := m.trainCard(lane, y, 30)
+	// Rows to spare: this test is about the field lines, not the car budget.
+	out := m.trainCard(lane, y, 30, 40)
 
 	lines := strings.Split(out, "\n")
 	find := func(label string) string {
@@ -2723,22 +2946,30 @@ func TestStylesAddNoVisibleCharacters(t *testing.T) {
 	same("prStyle", prLine, prStyle(&yard.PR{Number: 7, State: "OPEN", ChecksState: "failure"}).Render(prLine))
 }
 
-// clipBlock's cut announces itself. Without the marker a detail-pane title
-// clipped at the pane edge reads as the whole title, and a reader has no way
-// to tell there was more.
-func TestClipBlockMarksTheCut(t *testing.T) {
+// The cut a pane makes at its own edge announces itself. Without the marker a
+// detail-pane title clipped at the pane edge reads as the whole title, and a
+// reader has no way to tell there was more. This lived on clipBlock until the
+// panes grew borders and box took over fitting content to the pane.
+func TestPaneCutMarksItself(t *testing.T) {
 	const line = "conduit-tms-cbl.13  Fan-out has no audience filter"
 	const n = 20
-	out := strings.TrimSuffix(clipBlock(line+"\n", n), "\n")
+	row := func(content string) string {
+		// The single content row of a one-row box, with its two borders
+		// stripped back off.
+		inner := strings.Split(box(content+"\n", n, 1, ""), "\n")[1]
+		return strings.TrimSuffix(strings.TrimPrefix(inner, "│"), "│")
+	}
+
+	out := row(line)
 	if !strings.HasSuffix(out, ">") {
-		t.Errorf("clipBlock(%q, %d) = %q, want it to end in the cut marker", line, n, out)
+		t.Errorf("a cut pane row = %q, want it to end in the cut marker", out)
 	}
-	if w := ansi.StringWidth(out); w > n {
-		t.Errorf("clipBlock(%q, %d) width = %d, exceeds the limit", line, n, w)
+	if w := ansi.StringWidth(out); w != n {
+		t.Errorf("a cut pane row = %q, width %d, want exactly %d", out, w, n)
 	}
-	// A line that already fits comes back untouched — no marker on an uncut
-	// line.
-	if got := strings.TrimSuffix(clipBlock("short\n", n), "\n"); got != "short" {
-		t.Errorf("clipBlock on a fitting line = %q, want it unchanged", got)
+	// A line that already fits keeps its text — padded out to the border, but
+	// with no marker on an uncut line.
+	if got := row("short"); strings.TrimRight(got, " ") != "short" {
+		t.Errorf("a fitting pane row = %q, want its text unchanged", got)
 	}
 }

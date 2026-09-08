@@ -253,3 +253,19 @@ func TestPrintPlainCarriesNoEscapes(t *testing.T) {
 		}
 	}
 }
+
+// The TUI's pane borders (internal/ui's paneRule) never reach --plain: it is
+// the degradation path for terminals without box-drawing support, and it
+// stays border-free by construction — printPlain never touches paneRule —
+// rather than by an explicit flag check. This pins that down.
+func TestPrintPlainCarriesNoBorderGlyphs(t *testing.T) {
+	var buf bytes.Buffer
+	printPlain(&buf, testYard())
+	out := buf.String()
+
+	for _, glyph := range []string{"│", "─"} {
+		if strings.Contains(out, glyph) {
+			t.Errorf("--plain output contains border glyph %q:\n%s", glyph, out)
+		}
+	}
+}

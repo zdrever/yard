@@ -368,9 +368,12 @@ func TestConductorRailRendersOnTheRight(t *testing.T) {
 	if railLine == "" {
 		t.Fatalf("no line carrying the rail's orchestrator label, got:\n%s", m.View())
 	}
-	if off := strings.Index(railLine, "orchestrator"); off < termW {
-		t.Errorf("orchestrator label at column %d, want at or past the terminal's own column width (%d) — the rail must sit to the right of the terminal, not the left",
-			off, termW)
+	// The hosted pane's box owns columns 0..termW+1 — its content plus an edge
+	// each side — and boxPanes leaves one column of gap after it, so anything
+	// belonging to the rail starts at termW+3 at the earliest.
+	if off := strings.Index(railLine, "orchestrator"); off <= termW+1 {
+		t.Errorf("orchestrator label at column %d, want past the hosted pane's own box (columns 0..%d) — the rail must sit to the right of the terminal, not the left",
+			off, termW+1)
 	}
 
 	var noticeLine string
@@ -383,9 +386,139 @@ func TestConductorRailRendersOnTheRight(t *testing.T) {
 	if noticeLine == "" {
 		t.Fatalf("no line carrying the degraded notice, got:\n%s", m.View())
 	}
-	if off := strings.Index(noticeLine, "no session on feat/x"); off >= termW {
-		t.Errorf("degraded notice at column %d, want well left of the rail's column (%d) — the terminal's own content stays on the left",
+	// Column 0 is the hosted box's own left edge, so its content — the notice
+	// included — lives strictly inside columns 1..termW.
+	if off := strings.Index(noticeLine, "no session on feat/x"); off < 1 || off > termW {
+		t.Errorf("degraded notice at column %d, want inside the hosted pane's box (columns 1..%d) — the terminal's own content stays on the left",
 			off, termW)
+	}
+}
+
+// conductorView boxes both of its panes unconditionally — unlike lanesView
+// and beadsView, it is not gated on splitPanes(), because the Conductor tab
+// has no single-pane fallback mode the way Trains and Cars do.
+// TestPaneBoxesAppearOnlyWhenSplit pins the Trains/Cars behaviour (boxes only
+// at or above splitWidth); this pins the Conductor tab's deliberately
+// different one — both boxes must still show well below splitWidth, where
+// Trains and Cars have already dropped theirs.
+//
+// A corner glyph is what makes this a box check rather than a rule check:
+// hRule already draws paneRule.Top across the frame on every tab, so only the
+// corners distinguish a closed box from the horizontal rules around it.
+func TestConductorBoxesShowRegardlessOfSplitWidth(t *testing.T) {
+	for _, width := range []int{120, 80} {
+		y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+			{Branch: "feat/x", Worktree: yard.Worktree{Path: t.TempDir()}},
+		}}
+		var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+		m, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: 40})
+		m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+		defer func() { cleanup(m) }()
+
+		out := ansi.Strip(m.View())
+		for _, want := range []string{
+			paneRule.TopLeft,     // a box is opened
+			paneRule.BottomRight, // and closed again
+			paneRule.Left,        // with sides down its full height
+			"orchestrator",       // the hosted pane names what it is showing
+			"Rail",               // and the rail names itself
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("width %d: Conductor tab should draw both boxes even below splitWidth (%d); %q is missing\n---\n%s",
+					width, splitWidth, want, out)
+			}
+		}
+	}
+}
+
+// The hosted pane's box is named for the pane it is showing, not for the tab:
+// the child paints the box's interior itself, so which train's session you are
+// looking at is the one thing the frame has to say. The rail's own row says it
+// too, but the row scrolls and the highlight is easy to lose track of.
+func TestConductorBoxIsTitledForTheSelectedPane(t *testing.T) {
+	y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+		{Branch: "feat/x", Worktree: yard.Worktree{Path: t.TempDir()}},
+	}}
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	// The top edge of the hosted pane's box is the first line of the body,
+	// two rows down: the header, then the rule under it.
+	topEdge := func() string { return strings.Split(ansi.Strip(m.View()), "\n")[termTopChrome] }
+
+	if got := topEdge(); !strings.HasPrefix(got, paneRule.TopLeft+paneRule.Top+" orchestrator ") {
+		t.Errorf("the orchestrator's pane should be named in its own top edge, got %q", got)
+	}
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlX})                     // release focus so j drives the rail
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")}) // onto feat/x
+
+	if got := topEdge(); !strings.HasPrefix(got, paneRule.TopLeft+paneRule.Top+" feat/x ") {
+		t.Errorf("selecting a train should retitle the hosted pane's box, got %q", got)
+	}
+}
+
+// The Conductor's frame has to fit the window with a row to spare, the way
+// every other tab's does. View() ends its output with a newline, so a frame
+// that filled the window exactly would scroll the terminal by one and take
+// the tab strip off the top with it — and once the pane is boxed, the row
+// that goes is not a blank one: it is the box's own top edge, so the frame
+// reads as an unclosed box under a missing header.
+//
+// termSize() is what holds the line, which is why the budget it hands the pty
+// is checked here against the composed frame rather than against arithmetic
+// restated from termSize itself.
+func TestConductorFrameFitsTheWindow(t *testing.T) {
+	for _, size := range []struct{ w, h int }{{100, 28}, {80, 24}, {120, 40}} {
+		y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+			{Branch: "feat/x", Worktree: yard.Worktree{Path: t.TempDir()}},
+		}}
+		var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+		m, _ = m.Update(tea.WindowSizeMsg{Width: size.w, Height: size.h})
+		m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+		defer func() { cleanup(m) }()
+
+		out := ansi.Strip(m.View())
+		lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+		if len(lines) > size.h-1 {
+			t.Errorf("%dx%d: Conductor frame is %d lines, want at most %d\n---\n%s",
+				size.w, size.h, len(lines), size.h-1, out)
+		}
+
+		// The box has to be closed inside that budget, not merely started:
+		// a bottom edge pushed off the bottom is the failure this guards.
+		if !strings.Contains(out, paneRule.BottomLeft) {
+			t.Errorf("%dx%d: the hosted pane's box never closes\n---\n%s", size.w, size.h, out)
+		}
+	}
+}
+
+// Boxing the Conductor's panes gives the tab the body/footer boundary it was
+// the only tab to lack: the other tabs draw hRule() there, termFooter() opens
+// with a bare newline. The boxes' bottom edges now sit on the last body row,
+// immediately above it.
+func TestConductorBodyEndsOnAClosedBoxAboveTheFooter(t *testing.T) {
+	y := &yard.Yard{Root: "/repo", Lanes: []yard.Lane{
+		{Branch: "feat/x", Worktree: yard.Worktree{Path: t.TempDir()}},
+	}}
+	var m tea.Model = New(Config{Dir: t.TempDir(), Interval: time.Hour, TermCommand: []string{"cat"}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 28})
+	m, _ = m.Update(refreshedMsg{multi: multiOf(y)})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	defer func() { cleanup(m) }()
+
+	lines := strings.Split(strings.TrimSuffix(ansi.Strip(m.View()), "\n"), "\n")
+
+	// termFooter is a blank line and then its hint, so the body's last row is
+	// third from the end.
+	body := lines[len(lines)-3]
+	if !strings.HasPrefix(body, paneRule.BottomLeft) || !strings.HasSuffix(body, paneRule.BottomRight) {
+		t.Errorf("the row above the footer should be the boxes' bottom edges, got %q", body)
 	}
 }
 

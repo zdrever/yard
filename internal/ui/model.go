@@ -931,7 +931,7 @@ func (m Model) View() string {
 
 	var b strings.Builder
 	b.WriteString(m.header())
-	b.WriteString("\n")
+	b.WriteString(m.hRule())
 
 	if m.showHelp {
 		b.WriteString(m.helpView())
@@ -1076,6 +1076,26 @@ func (m Model) header() string {
 	return line + "\n"
 }
 
+// hRule is the horizontal divider drawn between the header and the body, and
+// again between the body and the footer, so those three regions read as
+// separate bordered sections rather than one undifferentiated field of text.
+// It reuses rows View() and footer() already leave blank for exactly this
+// purpose, so it costs no extra vertical space beyond what those functions
+// already budget. It shares its glyph source with the pane-split grammar's
+// vertical divider (pane.go's paneRule) so both borders agree on style.
+//
+// At width<=0 a full-width rule is meaningless, but the row itself must
+// still be emitted: both call sites replaced a separator that was
+// unconditionally a blank line before borders existed, and dropping the row
+// entirely regresses behind that baseline (e.g. an error that arrives before
+// the first WindowSizeMsg, while m.width is still its zero value).
+func (m Model) hRule() string {
+	if m.width <= 0 {
+		return "\n"
+	}
+	return strings.Repeat(paneRule.Top, m.width) + "\n"
+}
+
 func (m Model) attentionCount() int {
 	n := 0
 	for _, y := range m.repos {
@@ -1155,7 +1175,7 @@ func (m Model) footer() string {
 	for _, t := range tail {
 		parts = append(parts, styFaint.Render(t))
 	}
-	return "\n" + strings.Join(parts, styFaint.Render(footerSep)) + "\n"
+	return m.hRule() + strings.Join(parts, styFaint.Render(footerSep)) + "\n"
 }
 
 // flattenLines collapses a multi-line message onto one line. Used where a

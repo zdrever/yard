@@ -3,6 +3,7 @@ package ui
 import (
 	"strings"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -17,15 +18,51 @@ const splitWidth = 100
 // layout.
 func (m Model) splitPanes() bool { return m.width >= splitWidth }
 
+// paneRule is the single source every border in the TUI draws its glyphs
+// from: the pane boxes (box and boxPanes, below), which now frame every
+// bordered section the dashboard has — the Conductor's hosted pane and rail
+// included — and the header/footer horizontal rule (model.go's hRule). It is
+// never referenced from main.go's separate --plain render path, which is what
+// keeps --plain border-free by construction rather than by an explicit flag
+// check.
+//
+// Rounded rather than normal, because a pane is now a four-sided box and its
+// corners are visible: the selected shape is `╭─ Cars ─╮`. The swap costs the
+// existing callers nothing — both border sets spell the straight runs with
+// the same glyphs, so .Top is still "─" and .Left/.Right are still "│", and
+// only the four corners this file newly reads differ between them.
+var paneRule = lipgloss.RoundedBorder()
+
+// paneChrome is the display columns a split layout spends on everything that
+// is not pane content: two borders for each of the two boxes, plus the single
+// column of gap between them. It replaced a gutter of 2 when the panes stopped
+// sharing one divider and grew borders of their own — a pane is now framed on
+// all four sides, so each one pays for its own left and right edge.
+const paneChrome = 2 + 2 + 1
+
+// paneRowChrome is paneChrome's vertical sibling: the display rows one box
+// spends on chrome rather than content, its top and bottom edge. Unlike
+// paneChrome it is counted per box, not per pair — two boxes laid side by side
+// share their rows, where side-by-side boxes each pay for their own columns.
+//
+// Stated once because two unrelated budgets subtract it — paneRows for the
+// list tabs, termSize for the hosted pane — and a border that grew on one but
+// not the other would overflow the window on exactly one tab, which is the
+// hardest kind of layout bug to notice.
+const paneRowChrome = 2
+
 // paneWidths divides total display columns between the list pane and the detail
-// pane, with a gutter between them. The 40/30 floors are only meaningful for a
-// caller that has already gated on splitPanes(): below that threshold the
-// right pane's floor wins and the left pane gets whatever is left over, which
-// can be too narrow for the list's own fixed chrome. Both returns are clamped
-// to zero, so no caller — gated or not — is ever handed a negative width.
+// pane, leaving room for the chrome between and around them. The 40/30 floors
+// are only meaningful for a caller that has already gated on splitPanes():
+// below that threshold the right pane's floor wins and the left pane gets
+// whatever is left over, which can be too narrow for the list's own fixed
+// chrome. Both returns are clamped to zero, so no caller — gated or not — is
+// ever handed a negative width.
+//
+// Both returns are INTERIOR widths: what the pane's content gets, with its
+// own border already paid for out of paneChrome.
 func paneWidths(total int) (left, right int) {
-	const gutter = 2
-	avail := max(0, total-gutter)
+	avail := max(0, total-paneChrome)
 
 	left = max(avail*55/100, 40)
 	if right = avail - left; right < 30 {
@@ -36,21 +73,79 @@ func paneWidths(total int) (left, right int) {
 	return max(0, left), max(0, right)
 }
 
-// joinPanes lays two rendered blocks side by side, clipped to maxRows. Both
-// blocks arrive already styled, which is why every width calculation here runs
-// through the ANSI-aware helpers below rather than pad() and truncate(). A
-// left-pane line too wide for its column is cut with a visible marker: a cut
-// that ends dead mid-word reads as the whole value.
-func joinPanes(left, right string, leftW, maxRows int) string {
-	l, r := splitBlock(left), splitBlock(right)
-
-	n := max(len(l), len(r))
-	if maxRows > 0 && n > maxRows {
-		n = maxRows
+// box frames a rendered block in a four-sided border with the pane's name set
+// into the top edge, producing exactly (innerW+2) columns by (innerH+2) rows.
+// A pane that is only ruled off from its neighbour still reads as a region of
+// one large field of text; a closed box reads as a thing, and the name in its
+// top edge says which thing without spending a content row on a heading.
+//
+// The name sits one rule character in from the corner rather than centred:
+// left-flush is where the eye already is, having just read the row above.
+//
+// content arrives styled, so every measurement here runs through the
+// ANSI-aware helpers rather than pad()/truncate(). Each row is both padded
+// and clipped to innerW — the clip is a floor under the caller, not a
+// substitute for it, since a caller that renders to its own width can break
+// a line where a word ends instead of mid-token — and the block as a whole is
+// clipped to innerH, which is the row budget the caller must have windowed
+// against for the cut to land somewhere it already accounted for.
+func box(content string, innerW, innerH int, title string) string {
+	if innerW <= 0 || innerH <= 0 {
+		// Nothing survives a border at these dimensions — the border IS the
+		// whole width. Emit nothing rather than a frame around no content.
+		return ""
 	}
+	lines := splitBlock(content)
 
 	var b strings.Builder
-	for i := range n {
+	b.WriteString(boxTop(innerW, title) + "\n")
+	for i := range innerH {
+		var l string
+		if i < len(lines) {
+			l = lines[i]
+		}
+		b.WriteString(paneRule.Left + padANSI(truncANSIMark(l, innerW), innerW) + paneRule.Right + "\n")
+	}
+	b.WriteString(paneRule.BottomLeft + strings.Repeat(paneRule.Bottom, innerW) + paneRule.BottomRight + "\n")
+	return b.String()
+}
+
+// boxTop draws box's top edge, setting title into it where there is room.
+//
+// A title that does not fit is dropped entirely rather than truncated. Every
+// other cut in this file announces itself with a marker precisely so a clipped
+// value is not mistaken for a whole one, and that reasoning is at its sharpest
+// for a pane's name: "Trai" is not a shortened "Trains" to a reader, it is a
+// different pane. A plain top edge says "unnamed", which is honest; a cut name
+// says something false.
+func boxTop(innerW int, title string) string {
+	rule := strings.Repeat(paneRule.Top, innerW)
+	// One leading rule glyph, then the name with a space each side. Anything
+	// less than that and there is no edge left to read the name as set into.
+	if w := ansi.StringWidth(title); title != "" && w+3 <= innerW {
+		rule = paneRule.Top + " " + title + " " + strings.Repeat(paneRule.Top, innerW-w-3)
+	}
+	return paneRule.TopLeft + rule + paneRule.TopRight
+}
+
+// boxPanes lays two rendered blocks side by side, each in its own box, sized
+// to innerW columns and innerH rows of content apiece.
+//
+// The two boxes do not share an edge. A single line between them would be
+// ambiguous — one border serving as two panes' walls reads as one table with
+// a column rule down it, which is the shape this layout is explicitly not.
+// The one column of gap costs a character and removes the ambiguity, and
+// paneWidths budgets for it.
+//
+// Both boxes are the same height whatever their content, because box pads to
+// innerH. A box whose bottom edge moved as the selection changed would draw
+// the eye to the frame instead of to what changed inside it.
+func boxPanes(left, right string, leftW, rightW, innerH int, leftTitle, rightTitle string) string {
+	l := splitBlock(box(left, leftW, innerH, leftTitle))
+	r := splitBlock(box(right, rightW, innerH, rightTitle))
+
+	var b strings.Builder
+	for i := range max(len(l), len(r)) {
 		var ll, rl string
 		if i < len(l) {
 			ll = l[i]
@@ -58,29 +153,9 @@ func joinPanes(left, right string, leftW, maxRows int) string {
 		if i < len(r) {
 			rl = r[i]
 		}
-
-		row := padANSI(truncANSIMark(ll, leftW), leftW)
-		if rl == "" {
-			// Nothing to sit beside, so do not ship trailing whitespace.
-			b.WriteString(strings.TrimRight(row, " "))
-		} else {
-			b.WriteString(row + "  " + strings.TrimRight(rl, " "))
-		}
-		b.WriteString("\n")
+		b.WriteString(ll + " " + rl + "\n")
 	}
 	return b.String()
-}
-
-// clipBlock trims every line of a rendered block to n display columns, so one
-// over-long line cannot push a neighbouring pane off screen. The cut
-// announces itself — a title that stops dead mid-word gives a reader no way
-// to tell it was clipped rather than being the whole of what there was.
-func clipBlock(s string, n int) string {
-	lines := splitBlock(s)
-	for i, l := range lines {
-		lines[i] = truncANSIMark(l, n)
-	}
-	return strings.Join(lines, "\n") + "\n"
 }
 
 // splitBlock breaks a rendered block into lines, dropping the single empty
